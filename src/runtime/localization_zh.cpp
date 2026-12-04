@@ -8,6 +8,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 
 namespace pn03 {
 
@@ -29,8 +30,13 @@ constexpr uint32_t kMesOffMsgQue    = 0x58u;
 constexpr uint32_t kMesOffMsgQueX   = 0x58u;
 constexpr uint32_t kMesOffMsgQueY   = 0x5Au;
 constexpr uint32_t kMesOffMsgQueEnd = 0x1E58u;
+constexpr uint32_t kMesOffChoiceState = 0x1E7Cu;
 constexpr uint32_t kMesQueStride    = 20u;
 constexpr uint32_t kMesQueMaxCount  = 384u; // (0x1E58 - 0x58) / 20 == 384
+
+inline bool is_cjk_overlay_language(GameLanguage lang) noexcept {
+    return lang == GameLanguage::SimplifiedChinese || lang == GameLanguage::TraditionalChinese;
+}
 
 inline bool is_valid_ram(uint32_t va) {
     return va >= 0x80000000u && va < 0x81800000u;
@@ -96,7 +102,7 @@ uint32_t resolve_cmes_entry_start(const Memory& mem, uint32_t lang_base, uint32_
     constexpr uint32_t kMaxEntries = 4096u;
     for (uint32_t i = 0; i < kMaxEntries; ++i) {
         const uint32_t off_va = lang_base + 8u + i * 4u;
-        if (!is_valid_ram(off_va) || (8u + i * 4u) >= min_table_end) {
+        if (!is_valid_ram(off_va) || !mem.is_valid_range(off_va, 4u) || (8u + i * 4u) >= min_table_end) {
             break;
         }
         const uint32_t off = mem.read_u32(off_va);
@@ -167,14 +173,14 @@ std::string strip_hex_tags(const std::string& s) {
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '<') {
             size_t j = i + 1;
-            while (j < s.size() && std::isxdigit(static_cast<unsigned char>(s[j]))) {
+            while (j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == ':')) {
                 ++j;
             }
             if (j > i + 1 && j < s.size() && s[j] == '>') {
                 const std::string tag = s.substr(i + 1, j - i - 1);
                 if (tag == "04") {
                     out.push_back('\n');
-                } else if (tag == "ffff" || tag == "FFFF") {
+                } else if (tag == "ffff" || tag == "FFFF" || tag == "sub:ffff" || tag == "sub:FFFF") {
                     out += "%s";
                 }
                 i = j;
@@ -296,6 +302,12 @@ const LocalizationOverlay* LocalizationOverlay::active_instance() {
 
 LocalizationOverlay::LocalizationOverlay(const RuntimeConfig& cfg) : cfg_(cfg) {
     std::vector<std::string> candidates;
+    const bool is_tw = (cfg_.language == GameLanguage::TraditionalChinese);
+    if (is_tw) {
+        candidates.push_back("assets/locales/zh_TW.json");
+        candidates.push_back("../assets/locales/zh_TW.json");
+        candidates.push_back("../../assets/locales/zh_TW.json");
+    }
     if (!cfg_.locale_overlay_path.empty()) {
         candidates.push_back(cfg_.locale_overlay_path);
     }
@@ -374,7 +386,7 @@ bool LocalizationOverlay::load_dictionary(const std::string& json_path) {
 
 void LocalizationOverlay::hook_mes_set_language(PPCContext& ctx, Memory& mem) const {
     const uint32_t dst_addr = ctx.r[3];
-    if (is_valid_ram(dst_addr)) {
+    if (is_valid_ram(dst_addr) && mem.is_valid_range(dst_addr, 4u)) {
         mem.write_u32(dst_addr, static_cast<uint32_t>(cfg_.language));
     }
     // Also mirror the GameLanguage enum inside runtime work / return r3 cleanly
@@ -416,12 +428,39 @@ std::string LocalizationOverlay::decode_gc_moji_stream(const Memory& mem, uint32
     if (!is_valid_ram(msg_vaddr)) {
         return {};
     }
+    max_words = (std::min)(max_words, Memory::ram_bytes_remaining(msg_vaddr) / 2u);
     std::string out;
     out.reserve(64);
     for (size_t i = 0; i < max_words; ++i) {
         const uint16_t v = mem.read_u16(msg_vaddr + static_cast<uint32_t>(i * 2u));
         if (v == 0x0001u) {
             break;
+        }
+        // Capcom P.N.03 2-word control codes: consume argument word BEFORE terminator check
+        // so e.g. 0x0006 0x0001 (pink/red color_id=1 in HELP titles) never terminates early!
+        if (v == 0x0006u && i + 1u < max_words) {
+            const uint16_t col_id = mem.read_u16(msg_vaddr + static_cast<uint32_t>((i + 1u) * 2u));
+            ++i;
+            char tag[24];
+            std::snprintf(tag, sizeof(tag), "<col:%u>", static_cast<unsigned>(col_id));
+            out += tag;
+            continue;
+        }
+        if (v == 0x000Bu && i + 1u < max_words) {
+            const uint16_t arg = mem.read_u16(msg_vaddr + static_cast<uint32_t>((i + 1u) * 2u));
+            ++i;
+            char tag[24];
+            std::snprintf(tag, sizeof(tag), "<0b:%x>", static_cast<unsigned>(arg));
+            out += tag;
+            continue;
+        }
+        if ((v == 0x000Cu || v == 0x000Fu) && i + 1u < max_words) {
+            const uint16_t sub_id = mem.read_u16(msg_vaddr + static_cast<uint32_t>((i + 1u) * 2u));
+            ++i;
+            char tag[24];
+            std::snprintf(tag, sizeof(tag), "<sub:%04x>", static_cast<unsigned>(sub_id));
+            out += tag;
+            continue;
         }
         append_gc_moji_token(out, v);
     }
@@ -434,7 +473,7 @@ std::string LocalizationOverlay::clean_overlay_display_text(const std::string& s
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] == '<') {
             size_t j = i + 1;
-            while (j < s.size() && std::isxdigit(static_cast<unsigned char>(s[j]))) {
+            while (j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == ':')) {
                 ++j;
             }
             if (j > i + 1 && j < s.size() && s[j] == '>') {
@@ -443,7 +482,7 @@ std::string LocalizationOverlay::clean_overlay_display_text(const std::string& s
                     if (!out.empty() && out.back() != '\n') {
                         out.push_back('\n');
                     }
-                } else if (tag == "17c" || tag == "17C") {
+                } else if (tag == "17c" || tag == "17C" || tag == "0b:17c" || tag == "0b:17C") {
                     out += "  ▶ ";
                 }
                 i = j;
@@ -462,12 +501,17 @@ uint32_t next_utf8_cp(const std::string& s, size_t& i, size_t& byte_len) {
     const unsigned char c = static_cast<unsigned char>(s[i]);
     size_t n = 1u;
     uint32_t cp = c;
-    if (c >= 0xF0u && i + 3u < s.size() + 0u) { n = 4u; cp = c & 0x07u; }
-    else if (c >= 0xE0u && i + 2u < s.size() + 0u) { n = 3u; cp = c & 0x0Fu; }
-    else if (c >= 0xC0u && i + 1u < s.size() + 0u) { n = 2u; cp = c & 0x1Fu; }
+    const size_t remaining = s.size() - i;
+    if (c >= 0xF0u && c <= 0xF4u && remaining >= 4u) { n = 4u; cp = c & 0x07u; }
+    else if (c >= 0xE0u && c <= 0xEFu && remaining >= 3u) { n = 3u; cp = c & 0x0Fu; }
+    else if (c >= 0xC2u && c <= 0xDFu && remaining >= 2u) { n = 2u; cp = c & 0x1Fu; }
     for (size_t k = 1u; k < n; ++k) {
-        cp = (cp << 6u) | (static_cast<unsigned char>(s[i + k]) & 0x3Fu);
+        const unsigned char tail = static_cast<unsigned char>(s[i + k]);
+        if ((tail & 0xC0u) != 0x80u) { n = 1u; cp = c; break; }
+        cp = (cp << 6u) | (tail & 0x3Fu);
     }
+    if ((n == 3u && cp < 0x800u) || (n == 4u && cp < 0x10000u) ||
+        (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) { n = 1u; cp = c; }
     byte_len = n;
     i += n;
     return cp;
@@ -523,6 +567,10 @@ size_t LocalizationOverlay::count_cmes_page_index(const Memory& mem, uint32_t en
         const uint16_t v = mem.read_u16(entry_ptr + i * 2u);
         if (v == 0x0001u) {
             break;
+        }
+        if ((v == 0x0006u || v == 0x000Bu || v == 0x000Cu || v == 0x000Fu) && i + 1u < words) {
+            ++i;
+            continue;
         }
         if (v == 0x0004u) {
             ++pages;
@@ -669,10 +717,10 @@ void LocalizationOverlay::begin_frame() const {
 }
 
 bool LocalizationOverlay::try_on_mes_work_trans(uint32_t mes_wk_vaddr, const Memory& mem) const {
-    if (cfg_.language != GameLanguage::SimplifiedChinese || !cfg_.enable_hd_chinese_font) {
+    if (!is_cjk_overlay_language(cfg_.language) || !cfg_.enable_hd_chinese_font) {
         return false;
     }
-    if (!is_valid_ram(mes_wk_vaddr)) {
+    if (!is_valid_ram(mes_wk_vaddr) || !mem.is_valid_range(mes_wk_vaddr, kMesOffChoiceState + 3u)) {
         return false;
     }
     // CMesCtrl::MesTrans only processes slots whose status word (+0x00) has bit 0 set.
@@ -742,12 +790,39 @@ bool LocalizationOverlay::try_on_mes_work_trans(uint32_t mes_wk_vaddr, const Mem
         return false;
     }
 
-    // Render ONLY the active page; later pages appear after the player confirms (code04 -> next 0x0004 segment).
-    const std::string display = clean_overlay_display_text(extract_page_segment(zh, page_idx));
+    std::string page = extract_page_segment(zh, page_idx);
+    dedup_key ^= static_cast<uint32_t>(page_idx) * 0x9E3779B9u;
+    constexpr std::string_view choice_tag = "<07>";
+    if (page.find(choice_tag) != std::string::npos) {
+        struct ChoiceState {
+            uint8_t count;
+            uint8_t result;
+            uint8_t cursor;
+        };
+        const uint32_t state_addr = mes_wk_vaddr + kMesOffChoiceState;
+        const ChoiceState choice{
+            mem.read_u8(state_addr), mem.read_u8(state_addr + 1u), mem.read_u8(state_addr + 2u),
+        };
+
+        // These prefixes place the choice row. Suppress the generic continue glyph at that row.
+        for (const std::string_view prefix : {"<0b:17c><07>", "<0b><17c><07>"}) {
+            const size_t pos = page.find(prefix);
+            if (pos != std::string::npos) page.erase(pos, prefix.size() - choice_tag.size());
+        }
+        size_t idx = 0;
+        for (size_t pos = page.find(choice_tag); pos != std::string::npos;
+             pos = page.find(choice_tag, pos + 3u), ++idx) {
+            const bool selected = choice.result == 0u && idx < choice.count && idx == choice.cursor;
+            page.replace(pos, choice_tag.size(), selected ? "\xE2\x96\xB6" : "\xE3\x80\x80"); // U+25B6 / U+3000
+        }
+        const uint32_t packed_choice = (static_cast<uint32_t>(choice.count) << 16u) |
+                                       (static_cast<uint32_t>(choice.result) << 8u) | choice.cursor;
+        dedup_key ^= packed_choice * 0x85EBCA6Bu;
+    }
+    const std::string display = clean_overlay_display_text(page);
     if (display.empty()) {
         return false;
     }
-    dedup_key ^= static_cast<uint32_t>(page_idx) * 0x9E3779B9u;
 
     {
         std::lock_guard<std::mutex> lock(g_loc_frame_mtx);
@@ -776,7 +851,7 @@ void LocalizationOverlay::on_mes_work_trans(uint32_t mes_wk_vaddr, const Memory&
 }
 
 bool LocalizationOverlay::hook_font_draw(PPCContext& ctx, Memory& mem) const {
-    if (cfg_.language != GameLanguage::SimplifiedChinese || !cfg_.enable_hd_chinese_font) {
+    if (!is_cjk_overlay_language(cfg_.language) || !cfg_.enable_hd_chinese_font) {
         return false;
     }
     const uint32_t str_va = ctx.r[3];
@@ -799,7 +874,7 @@ bool LocalizationOverlay::hook_font_draw(PPCContext& ctx, Memory& mem) const {
         return false;
     }
     uint32_t rgba = 0xFFFFFFFFu;
-    if (is_valid_ram(col_va)) {
+    if (is_valid_ram(col_va) && mem.is_valid_range(col_va, 4u)) {
         rgba = mem.read_u32(col_va);
         if ((rgba & 0xFFu) == 0u) rgba |= 0xFFu;
     }
@@ -810,12 +885,12 @@ bool LocalizationOverlay::hook_font_draw(PPCContext& ctx, Memory& mem) const {
 }
 
 void LocalizationOverlay::hook_eprintf_buffering(PPCContext& ctx, Memory& mem) const {
-    if (cfg_.language != GameLanguage::SimplifiedChinese || !cfg_.enable_hd_chinese_font) {
+    if (!is_cjk_overlay_language(cfg_.language) || !cfg_.enable_hd_chinese_font) {
         return;
     }
     const uint32_t font_va = ctx.r[3];
     const uint32_t str_va  = ctx.r[4];
-    if (!is_valid_ram(font_va) || !is_valid_ram(str_va)) {
+    if (!is_valid_ram(font_va) || !mem.is_valid_range(font_va, 8u) || !is_valid_ram(str_va)) {
         return;
     }
     const std::string src = mem.read_cstring(str_va, 256);
@@ -839,7 +914,7 @@ void LocalizationOverlay::hook_eprintf_buffering(PPCContext& ctx, Memory& mem) c
 }
 
 void LocalizationOverlay::emit_active_ui_scene_overlays(const Memory& mem) const {
-    if (cfg_.language != GameLanguage::SimplifiedChinese || !cfg_.enable_hd_chinese_font) {
+    if (!is_cjk_overlay_language(cfg_.language) || !cfg_.enable_hd_chinese_font) {
         return;
     }
     for (uint32_t i = 0; i < kCMesWkSlots; ++i) {
@@ -858,8 +933,9 @@ void LocalizationOverlay::emit_active_ui_scene_overlays(const Memory& mem) const
 }
 
 std::string LocalizationOverlay::resolve_localized_asset_path(const std::string& orig_path) const {
-    if (cfg_.language == GameLanguage::SimplifiedChinese) {
-        const std::string mod_rel = "assets/locales/zh_CN/iso_override/" + orig_path;
+    if (is_cjk_overlay_language(cfg_.language)) {
+        const std::string loc_dir = (cfg_.language == GameLanguage::TraditionalChinese) ? "zh_TW" : "zh_CN";
+        const std::string mod_rel = "assets/locales/" + loc_dir + "/iso_override/" + orig_path;
         if (std::filesystem::exists(mod_rel)) {
             return mod_rel;
         }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(PN03_WinPort VERSION 2.4.0 LANGUAGES CXX)
+project(PN03_WinPort VERSION 2.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,5 +53,14 @@ if(WIN32)
     target_link_libraries(pn03_cpp_tests PRIVATE xinput d3d11 dxgi d3dcompiler xaudio2 ole32 comdlg32 user32 gdi32 gdiplus dwmapi msimg32 winmm shell32)
 endif()
 
+add_executable(pn03_v25_regressions
+    tests/test_v25_regressions.cpp
+    ${PN03_RUNTIME_SOURCES}
+)
+if(WIN32)
+    target_link_libraries(pn03_v25_regressions PRIVATE xinput d3d11 dxgi d3dcompiler xaudio2 ole32 comdlg32 user32 gdi32 gdiplus dwmapi msimg32 winmm shell32)
+endif()
+
 enable_testing()
 add_test(NAME PN03RuntimeCppTests COMMAND pn03_cpp_tests)
+add_test(NAME PN03V25RegressionTests COMMAND pn03_v25_regressions)

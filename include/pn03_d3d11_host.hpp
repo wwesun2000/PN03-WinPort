@@ -13,6 +13,8 @@ class Win32D3D11Host {
 public:
     explicit Win32D3D11Host(RuntimeConfig& cfg) : cfg_(cfg) {}
     ~Win32D3D11Host();
+    Win32D3D11Host(const Win32D3D11Host&) = delete;
+    Win32D3D11Host& operator=(const Win32D3D11Host&) = delete;
 
     // Displays the interactive Windows GUI Pre-Launch Configuration Dialog
     bool show_prelaunch_settings_window();
@@ -41,6 +43,7 @@ public:
     bool is_initialized() const { return initialized_; }
     bool is_close_requested() const { return close_requested_; }
     void mark_close_requested() { close_requested_ = true; }
+    void mark_window_destroyed() { close_requested_ = true; hwnd_ = nullptr; }
     size_t last_rendered_batch_count() const { return last_rendered_batches_; }
     size_t last_rendered_triangle_count() const { return last_rendered_triangles_; }
     uint32_t efb_width() const { return efb_width_; }
@@ -104,6 +107,7 @@ private:
     void* blend_opaque_         = nullptr;
     void* blend_alpha_          = nullptr;
     void* blend_additive_       = nullptr;
+    void* blend_additive_one_   = nullptr;
     void* dss_depth_rw_         = nullptr;
     void* dss_depth_ro_         = nullptr;
     void* dss_depth_none_       = nullptr;
@@ -118,6 +122,8 @@ private:
     std::unordered_map<std::string, uint64_t> text_srv_lru_;
     std::unordered_map<std::string, std::pair<int, int>> text_size_cache_;
     uint64_t cache_lru_tick_ = 0u;
+    uint64_t last_tex_invalidation_gen_ = 0u;
+    std::unordered_map<uint64_t, void*> frame_tex_srv_dedup_;
 #endif
     uint32_t efb_width_         = 1920u;
     uint32_t efb_height_        = 1080u;

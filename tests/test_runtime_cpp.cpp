@@ -41,6 +41,13 @@ static void test_memory_and_ppc_context() {
     assert(mem.read_u32(0x80003100u) == 0x3C208028u);
     assert(mem.read_u16(0x80003100u) == 0x3C20u);
     assert(mem.read_u8(0x80003100u)  == 0x3Cu);
+    assert(mem.read_u32(0x00003100u) == 0x3C208028u);
+    assert(mem.read_u32(0xC0003100u) == 0x3C208028u);
+    mem.write_u32(0xCC000000u, 0x12345678u);
+    mem.write_u32(0x817FFFFFu, 0xFFFFFFFFu);
+    assert(mem.read_u32(0xCC000000u) == 0x12345678u);
+    assert(mem.read_u32(0x817FFFFFu) == 0u);
+    assert(mem.translate(0x817FFFFFu, 2) == nullptr);
 
     mem.write_f64(0x80190000u, 3.141592653589793);
     assert(std::fabs(mem.read_f64(0x80190000u) - 3.141592653589793) < 1e-12);
@@ -86,6 +93,8 @@ static void test_lzs_decode_roundtrip() {
     assert(decoded.size() == payload.size());
     std::string roundtrip(reinterpret_cast<const char*>(decoded.data()), decoded.size());
     assert(roundtrip == payload);
+    const uint8_t missing_flags[13] = {0, 0, 0, 1};
+    assert(IsoStreamReader::lzs_decode(missing_flags, sizeof(missing_flags)).empty());
     std::cout << "[PASS] test_lzs_decode_roundtrip (" << decoded.size() << " bytes verified)\n";
 }
 
@@ -360,6 +369,9 @@ static void test_logger_rotation_and_pruning() {
     assert(lg.is_initialized());
     assert(!lg.should_log(LogLevel::Debug));
     assert(lg.should_log(LogLevel::Info));
+    assert(!lg.should_log(LogLevel::Off));
+    const auto other_log = tmp_dir / "other_application.log";
+    std::ofstream(other_log) << "Keep this file";
 
     lg.set_current_frame(42u);
     lg.log(LogLevel::Debug, "UNIT", "filtered debug line");
@@ -377,6 +389,7 @@ static void test_logger_rotation_and_pruning() {
     assert(total_b > 0u);
     assert(total_b <= 900u);
     assert(fs::exists(lg.active_log_path()));
+    assert(fs::exists(other_log));
 
     lg.shutdown();
     assert(!lg.is_initialized());
@@ -501,6 +514,30 @@ void test_audio_ax_mixer_and_aram_step() {
     ctx.r[3] = 0u;
     assert(dispatch_recompiled_function(0x800F7C68u, ctx, mem));
     assert(ctx.r[3] == 1u);
+
+    // A guest soft reset must stop looping AX voices and discard active and pending AI DMA.
+    cfg.audio_muted = false;
+    ax.set_config(cfg);
+    ctx.r[1] = 0x80F00000u;
+    ctx.r[3] = kMramAudioBuf;
+    ctx.r[4] = 640u;
+    assert(dispatch_recompiled_function(0x8011136Cu, ctx, mem)); // AIInitDMA
+    assert(dispatch_recompiled_function(0x80111404u, ctx, mem)); // AIStartDMA
+    ctx.r[3] = kMramAudioBuf + 32u;
+    assert(dispatch_recompiled_function(0x8011136Cu, ctx, mem)); // Queue the next DMA block
+    const uint32_t last_voice = kAxVpbBase + (AudioAXInterface::kMaxVoices - 1u) * AudioAXInterface::kAxVpbStride;
+    mem.write_u16(last_voice + 326u, 1u);
+    assert(dispatch_recompiled_function(0x801394ECu, ctx, mem)); // Snd_soft_reset_req
+    assert(ax.active_voice_count() == 0u);
+    assert(!ax.is_dma_enabled() && ax.ai_dma_addr() == 0u && ax.ai_dma_len() == 0u);
+    assert(mem.read_u16(kAxVpbBase + 326u) == 0u && mem.read_u16(last_voice + 326u) == 0u);
+    const auto reset_pcm = ax.mix_stereo_frame(mem, 540u);
+    assert(std::all_of(reset_pcm.begin(), reset_pcm.end(), [](int16_t sample) { return sample == 0; }));
+
+    // A new voice can reuse the bank already loaded into ARAM.
+    mem.write_u16(kAxVpbBase + 326u, 1u);
+    const auto restarted_pcm = ax.mix_stereo_frame(mem, 540u);
+    assert(std::any_of(restarted_pcm.begin(), restarted_pcm.end(), [](int16_t sample) { return sample != 0; }));
 
     ax.reset_state();
     reset_hle_runtime_state(mem);
@@ -1304,9 +1341,10 @@ void test_sky_stage1_alpha_and_4_3_1080p_efb() {
     gx.set_config(cfg);
 
     ctx.r[3] = 0u; ctx.r[4] = 0u; ctx.r[5] = 640u; ctx.r[6] = 480u;
-    assert(dispatch_recompiled_function(0x801264E4u, ctx, mem)); // GXSetDispCopySrc(0,0,640,480)
+    assert(!dispatch_recompiled_function(0x801264E4u, ctx, mem)); // Interior address, not a GX entry
+    assert(dispatch_recompiled_function(0x80120F4Cu, ctx, mem)); // GXSetDispCopySrc(0,0,640,480)
     ctx.r[3] = 640u; ctx.r[4] = 480u;
-    assert(dispatch_recompiled_function(0x8012650Cu, ctx, mem)); // GXSetDispCopyDst(640,480)
+    assert(dispatch_recompiled_function(0x8012106Cu, ctx, mem)); // GXSetDispCopyDst(640,480)
     ctx.f[1] = 0.0; ctx.f[2] = 0.0; ctx.f[3] = 640.0; ctx.f[4] = 480.0; ctx.f[5] = 0.0; ctx.f[6] = 1.0;
     assert(dispatch_recompiled_function(0x80126334u, ctx, mem)); // GXSetViewport
     ctx.r[3] = 0u; ctx.r[4] = 0u; ctx.r[5] = 640u; ctx.r[6] = 480u;
@@ -1606,9 +1644,9 @@ void test_vulkan_host_efb_msaa_fxaa_and_overlay_render() {
     gx.set_config(cfg);
 
     ctx.r[3] = 0u; ctx.r[4] = 0u; ctx.r[5] = 640u; ctx.r[6] = 480u;
-    assert(dispatch_recompiled_function(0x801264E4u, ctx, mem)); // GXSetDispCopySrc
+    assert(dispatch_recompiled_function(0x80120F4Cu, ctx, mem)); // GXSetDispCopySrc
     ctx.r[3] = 640u; ctx.r[4] = 480u;
-    assert(dispatch_recompiled_function(0x8012650Cu, ctx, mem)); // GXSetDispCopyDst
+    assert(dispatch_recompiled_function(0x8012106Cu, ctx, mem)); // GXSetDispCopyDst
     ctx.f[1] = 0.0; ctx.f[2] = 0.0; ctx.f[3] = 640.0; ctx.f[4] = 480.0; ctx.f[5] = 0.0; ctx.f[6] = 1.0;
     assert(dispatch_recompiled_function(0x80126334u, ctx, mem)); // GXSetViewport
     ctx.r[3] = 0u; ctx.r[4] = 0u; ctx.r[5] = 640u; ctx.r[6] = 480u;

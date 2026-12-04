@@ -108,9 +108,12 @@ struct GXBoundTexture {
 };
 
 struct GXTlutSlot {
-    uint32_t data_vaddr  = 0;
-    uint32_t format      = 1; // 0=GX_TL_IA8, 1=GX_TL_RGB565, 2=GX_TL_RGB5A3
-    uint16_t num_entries = 0;
+    uint32_t data_vaddr    = 0;
+    uint32_t format        = 1; // 0=GX_TL_IA8, 1=GX_TL_RGB565, 2=GX_TL_RGB5A3
+    uint16_t num_entries   = 0;
+    bool     has_snapshot  = false;
+    uint64_t snapshot_hash = 0;
+    uint16_t entries[256]{};
 };
 
 struct GXDrawBatch {
@@ -166,6 +169,15 @@ public:
     void execute_display_list(const Memory& mem, uint32_t list_vaddr, uint32_t byte_len);
 
     // Decodes any GameCube tiled texture (I4/I8/IA4/IA8/RGB565/RGB5A3/RGBA8/C4/C8/C14X2/CMPR) into linear RGBA8
+    // Texture invalidation generation & fast content fingerprinting (BUG-05 fix)
+    void invalidate_texture_cache() noexcept { ++tex_invalidation_gen_; }
+    uint64_t texture_invalidation_generation() const noexcept { return tex_invalidation_gen_; }
+    uint64_t compute_gc_texture_content_hash(
+        const Memory& mem,
+        const GXBoundTexture& tex,
+        const GXTlutSlot* tlut = nullptr
+    ) const noexcept;
+
     std::vector<uint8_t> decode_gc_texture_to_rgba8(
         const Memory& mem,
         const GXBoundTexture& tex,
@@ -210,6 +222,8 @@ public:
     const RuntimeConfig& config() const { return cfg_; }
     uint32_t current_vi_retrace_count() const noexcept { return vi_retrace_count_; }
     void advance_vi_retraces(uint32_t count = 1u) noexcept { vi_retrace_count_ += count; }
+    size_t consume_vi_wait_audio_samples(size_t budget) noexcept;
+    void service_thp_retrace(PPCContext& ctx, Memory& mem) const;
 
 private:
     struct DLAttrOp {
@@ -253,6 +267,7 @@ private:
 
     // Transform Unit (XF) Matrices
     float    proj_mtx_[4][4]{};
+    float    guest_proj_x_scale_ = 2.0f / 640.0f;
     uint32_t proj_type_        = 0; // 0 = GX_PERSPECTIVE, 1 = GX_ORTHOGRAPHIC
     float    pos_mtx_[10][3][4]{};
     float    nrm_mtx_[10][3][3]{};
@@ -272,6 +287,10 @@ private:
     uint16_t disp_copy_src_[4]  = {0u, 0u, 640u, 480u};
     uint16_t disp_copy_dst_[2]  = {640u, 480u};
     uint32_t disp_copy_gamma_   = 0u; // 0=1.0, 1=1.7, 2=2.2
+    uint16_t tex_copy_src_[4]   = {0u, 0u, 0u, 0u};
+    uint16_t tex_copy_dst_[2]   = {0u, 0u};
+    uint32_t tex_copy_fmt_      = 6u; // GX_TF_RGBA8
+    bool     tex_copy_mipmap_   = false;
     uint8_t  clear_rgba_[4]     = {8, 12, 22, 255};
     uint32_t clear_z_          = 0x00FFFFFFu;
 
@@ -351,10 +370,16 @@ private:
     bool                           batch_state_dirty_ = true;
     std::vector<GXOverlayTextItem> overlay_texts_{};
 
+    // Texture cache invalidation counter (incremented on GXInvalidateTexAll/Region & DVDRead/DCFlushRange)
+    uint64_t tex_invalidation_gen_ = 1u;
+
     // VI State
     uint32_t vi_xfb_vaddr_     = 0;
     uint32_t vi_retrace_count_ = 0;
+    uint32_t vi_pre_cb_vaddr_ = 0;
     uint32_t vi_post_cb_vaddr_ = 0;
+    mutable uint32_t last_thp_service_retrace_ = UINT32_MAX;
+    size_t vi_wait_audio_samples_ = 0;
 };
 
 // Global singleton accessor used by dolphin_sdk_hle.cpp

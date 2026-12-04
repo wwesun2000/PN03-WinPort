@@ -3,6 +3,7 @@
 // Functions in this translation unit: 434
 // ============================================================================
 #include "pn03_ppc_context.hpp"
+#include "pn03_runtime.hpp"
 #include "pn03_symbols.hpp"
 #include "pn03_all_forwards.hpp"
 
@@ -17839,6 +17840,7 @@ void PopFreeVideoBuff_800D6290(PPCContext& ctx, Memory& mem) {
     /* 0x800D62A0 */ ctx.r[4] = ctx.r[1] + (8); // addi r4, r1, 8
     /* 0x800D62A4 */ ctx.r[3] = ctx.r[3] + (29536); // addi r3, r3, 29536 -> FreeTextureSetQueue
     /* 0x800D62A8 */ ctx.r[5] = 0x00000001u; // li r5, 1
+    wait_for_thp_worker_queue(mem, ctx.r[3]);
     /* 0x800D62AC */ ctx.call_indirect(0x800F5D2Cu, mem); // bl 0x800F5D2C <OSReceiveMessage>
     /* 0x800D62B0 */ ctx.r[3] = mem.read_u32(ctx.r[1] + (8)); // lwz r3, 8(r1)
     /* 0x800D62B4 */ ctx.r[0] = mem.read_u32(ctx.r[1] + (20)); // lwz r0, 20(r1)
@@ -19291,6 +19293,7 @@ void PopFreeReadBuff_800D7624(PPCContext& ctx, Memory& mem) {
     /* 0x800D7634 */ ctx.r[4] = ctx.r[1] + (8); // addi r4, r1, 8
     /* 0x800D7638 */ ctx.r[3] = ctx.r[3] + (30016); // addi r3, r3, 30016 -> FreeReadBufferQueue
     /* 0x800D763C */ ctx.r[5] = 0x00000001u; // li r5, 1
+    wait_for_thp_worker_queue(mem, ctx.r[3]);
     /* 0x800D7640 */ ctx.call_indirect(0x800F5D2Cu, mem); // bl 0x800F5D2C <OSReceiveMessage>
     /* 0x800D7644 */ ctx.r[3] = mem.read_u32(ctx.r[1] + (8)); // lwz r3, 8(r1)
     /* 0x800D7648 */ ctx.r[0] = mem.read_u32(ctx.r[1] + (20)); // lwz r0, 20(r1)
@@ -19326,6 +19329,7 @@ void PopReadedBuff2_800D7688(PPCContext& ctx, Memory& mem) {
     /* 0x800D7698 */ ctx.r[4] = ctx.r[1] + (8); // addi r4, r1, 8
     /* 0x800D769C */ ctx.r[3] = ctx.r[3] + (30080); // addi r3, r3, 30080 -> ReadedBufferQueue2
     /* 0x800D76A0 */ ctx.r[5] = 0x00000001u; // li r5, 1
+    wait_for_thp_worker_queue(mem, ctx.r[3]);
     /* 0x800D76A4 */ ctx.call_indirect(0x800F5D2Cu, mem); // bl 0x800F5D2C <OSReceiveMessage>
     /* 0x800D76A8 */ ctx.r[3] = mem.read_u32(ctx.r[1] + (8)); // lwz r3, 8(r1)
     /* 0x800D76AC */ ctx.r[0] = mem.read_u32(ctx.r[1] + (20)); // lwz r0, 20(r1)

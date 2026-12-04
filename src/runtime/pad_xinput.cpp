@@ -34,7 +34,9 @@ PadXInputBridge* PadXInputBridge::active_instance() {
 }
 
 int8_t PadXInputBridge::apply_deadzone_and_clamp(float v, float deadzone) {
-    if (std::fabs(v) < deadzone) return 0;
+    if (!std::isfinite(v) || !std::isfinite(deadzone)) return 0;
+    deadzone = std::clamp(deadzone, 0.0f, 1.0f);
+    if (std::fabs(v) <= deadzone || deadzone == 1.0f) return 0;
     float sign = (v >= 0.0f) ? 1.0f : -1.0f;
     float norm = (std::fabs(v) - deadzone) / (1.0f - deadzone);
     norm = std::clamp(norm, 0.0f, 1.0f);
@@ -646,19 +648,77 @@ static float analog_trigger_for_source(const XboxInputState& xstate, int src, bo
     return active ? 1.0f : 0.0f;
 }
 
-static void apply_pc_keyboard_to_gc_pad(GcPadStatus& pad) {
-#ifdef _WIN32
-    if (!is_our_process_foreground()) return;
-    auto key = [](int vk) -> bool { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+void PadXInputBridge::reset_mouse_tracking() const {
+    mouse_anchor_valid_ = false;
+    last_mouse_x_ = 0;
+    last_mouse_y_ = 0;
+}
 
-    if (key(VK_RETURN) || key(VK_ESCAPE)) pad.button |= PAD_BUTTON_START;
-    if (key('Z') || key(VK_SPACE))        pad.button |= PAD_BUTTON_A;
-    if (key('X') || key(VK_LSHIFT))       pad.button |= PAD_BUTTON_B;
-    if (key('C') || key('H'))             pad.button |= PAD_BUTTON_X;
-    if (key('V') || key('Y'))             pad.button |= PAD_BUTTON_Y;
-    if (key('Q') || key('1')) { pad.button |= PAD_TRIGGER_L; pad.triggerLeft  = 255; }
-    if (key('E') || key('3')) { pad.button |= PAD_TRIGGER_R; pad.triggerRight = 255; }
-    if (key(VK_TAB) || key('R'))          pad.button |= PAD_TRIGGER_Z;
+void PadXInputBridge::apply_keyboard_and_mouse_to_gc_pad(GcPadStatus& pad, const MouseInputState* mouse_override) const {
+    auto apply_mouse = [&](const MouseInputState& ms) {
+        if (!ms.focused) {
+            mouse_anchor_valid_ = false;
+            return;
+        }
+        if (ms.left_button) {
+            pad.button |= PAD_BUTTON_A; // Shoot / Confirm
+        }
+        if (ms.right_button) {
+            pad.button |= PAD_BUTTON_B; // Guard / Lock
+            pad.button |= PAD_TRIGGER_L;
+            pad.triggerLeft = 255;
+        }
+        if (ms.middle_button || ms.wheel_delta != 0) {
+            pad.button |= PAD_BUTTON_Y; // Dodge / Quick action
+        }
+        const float sens = std::clamp(cfg_.mouse_sensitivity, 0.25f, 3.00f);
+        const auto mouse_delta = [sens](float delta) {
+            return std::isfinite(delta) && std::isfinite(sens)
+                ? std::clamp(delta * sens * 2.5f, -200.0f, 200.0f) : 0.0f;
+        };
+        const float dx = mouse_delta(ms.delta_x);
+        const float dy = mouse_delta(cfg_.mouse_invert_y ? ms.delta_y : -ms.delta_y);
+        int cx = static_cast<int>(pad.substickX) + static_cast<int>(std::lround(dx));
+        int cy = static_cast<int>(pad.substickY) + static_cast<int>(std::lround(dy));
+        pad.substickX = static_cast<int8_t>(std::clamp(cx, -100, 100));
+        pad.substickY = static_cast<int8_t>(std::clamp(cy, -100, 100));
+    };
+
+    if (mouse_override != nullptr) {
+        mouse_anchor_valid_ = false;
+        if (cfg_.enable_mouse_controls) {
+            apply_mouse(*mouse_override);
+        }
+        return;
+    }
+
+#ifdef _WIN32
+    if (!is_our_process_foreground()) {
+        mouse_anchor_valid_ = false;
+        return;
+    }
+    auto key = [](int vk) -> bool {
+        return (vk > 0 && vk < 256) && ((GetAsyncKeyState(vk) & 0x8000) != 0);
+    };
+
+    const int explicit_keys[] = {
+        cfg_.kb_move_up, cfg_.kb_move_down, cfg_.kb_move_left, cfg_.kb_move_right,
+        cfg_.kb_cam_up, cfg_.kb_cam_down, cfg_.kb_cam_left, cfg_.kb_cam_right,
+        cfg_.kb_btn_a, cfg_.kb_btn_b, cfg_.kb_btn_x, cfg_.kb_btn_y,
+        cfg_.kb_btn_l, cfg_.kb_btn_r, cfg_.kb_btn_z, cfg_.kb_btn_start,
+    };
+    const auto bound_key = [&](int mapped, int default_key, int alternate) {
+        return key(mapped) || (mapped == default_key && key(alternate) &&
+            std::find(std::begin(explicit_keys), std::end(explicit_keys), alternate) == std::end(explicit_keys));
+    };
+    if (bound_key(cfg_.kb_btn_start, VK_RETURN, VK_ESCAPE)) pad.button |= PAD_BUTTON_START;
+    if (bound_key(cfg_.kb_btn_a, 'Z', VK_SPACE))            pad.button |= PAD_BUTTON_A;
+    if (bound_key(cfg_.kb_btn_b, 'X', VK_LSHIFT))           pad.button |= PAD_BUTTON_B;
+    if (bound_key(cfg_.kb_btn_x, 'C', 'H'))                 pad.button |= PAD_BUTTON_X;
+    if (key(cfg_.kb_btn_y))                       pad.button |= PAD_BUTTON_Y;
+    if (bound_key(cfg_.kb_btn_l, 'Q', '1')) { pad.button |= PAD_TRIGGER_L; pad.triggerLeft = 255; }
+    if (bound_key(cfg_.kb_btn_r, 'E', '3')) { pad.button |= PAD_TRIGGER_R; pad.triggerRight = 255; }
+    if (bound_key(cfg_.kb_btn_z, VK_TAB, 'R')) pad.button |= PAD_TRIGGER_Z;
 
     if (key(VK_UP))    pad.button |= PAD_BUTTON_UP;
     if (key(VK_DOWN))  pad.button |= PAD_BUTTON_DOWN;
@@ -667,21 +727,44 @@ static void apply_pc_keyboard_to_gc_pad(GcPadStatus& pad) {
 
     int sx = static_cast<int>(pad.stickX);
     int sy = static_cast<int>(pad.stickY);
-    if (key('A')) sx -= 100;
-    if (key('D')) sx += 100;
-    if (key('W')) sy += 100;
-    if (key('S')) sy -= 100;
+    if (key(cfg_.kb_move_left))  sx -= 100;
+    if (key(cfg_.kb_move_right)) sx += 100;
+    if (key(cfg_.kb_move_up))    sy += 100;
+    if (key(cfg_.kb_move_down))  sy -= 100;
     pad.stickX = static_cast<int8_t>(std::clamp(sx, -100, 100));
     pad.stickY = static_cast<int8_t>(std::clamp(sy, -100, 100));
 
     int cx = static_cast<int>(pad.substickX);
     int cy = static_cast<int>(pad.substickY);
-    if (key('J')) cx -= 100;
-    if (key('L')) cx += 100;
-    if (key('I')) cy += 100;
-    if (key('K')) cy -= 100;
+    if (key(cfg_.kb_cam_left))  cx -= 100;
+    if (key(cfg_.kb_cam_right)) cx += 100;
+    if (key(cfg_.kb_cam_up))    cy += 100;
+    if (key(cfg_.kb_cam_down))  cy -= 100;
     pad.substickX = static_cast<int8_t>(std::clamp(cx, -100, 100));
     pad.substickY = static_cast<int8_t>(std::clamp(cy, -100, 100));
+
+    if (cfg_.enable_mouse_controls) {
+        POINT pt{};
+        MouseInputState ms{};
+        ms.focused = true;
+        ms.left_button   = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        ms.right_button  = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        ms.middle_button = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+        if (GetCursorPos(&pt)) {
+            if (mouse_anchor_valid_) {
+                ms.delta_x = static_cast<float>(static_cast<int64_t>(pt.x) - last_mouse_x_);
+                ms.delta_y = static_cast<float>(static_cast<int64_t>(pt.y) - last_mouse_y_);
+            }
+            last_mouse_x_ = pt.x;
+            last_mouse_y_ = pt.y;
+            mouse_anchor_valid_ = true;
+        } else {
+            mouse_anchor_valid_ = false;
+        }
+        apply_mouse(ms);
+    } else {
+        mouse_anchor_valid_ = false;
+    }
 #else
     (void)pad;
 #endif
@@ -749,7 +832,7 @@ GcPadStatus PadXInputBridge::translate_to_gc_pad(const XboxInputState& xstate) c
     if (xstate.dpad_down)  btns |= PAD_BUTTON_DOWN;
     if (xstate.dpad_up)    btns |= PAD_BUTTON_UP;
 
-    const float th = cfg_.trigger_threshold;
+    const float th = std::clamp(cfg_.trigger_threshold, 1.0f / 255.0f, 1.0f);
     const bool gc_a     = eval_xbox_input_source(xstate, cfg_.bind_gc_a, th);
     const bool gc_b     = eval_xbox_input_source(xstate, cfg_.bind_gc_b, th);
     const bool gc_x     = eval_xbox_input_source(xstate, cfg_.bind_gc_x, th);
@@ -816,7 +899,7 @@ void PadXInputBridge::write_pad_status_to_addr(Memory& mem, uint32_t dest_vaddr,
     XboxInputState xst = eff_ov ? *eff_ov : poll_xbox_controller();
     GcPadStatus pad0 = translate_to_gc_pad(xst);
     if (!eff_ov) {
-        apply_pc_keyboard_to_gc_pad(pad0);
+        apply_keyboard_and_mouse_to_gc_pad(pad0);
         // Keep GC Channel 0 connected via keyboard fallback even without physical gamepad hardware.
         if (pad0.err != 0) pad0.err = 0;
     }

@@ -18,6 +18,11 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -83,6 +88,9 @@ struct GcCoopThread {
 static std::unordered_map<uint32_t, std::shared_ptr<GcCoopThread>> g_coop_threads;
 static thread_local GcCoopThread* tls_current_coop_thread = nullptr;
 static uint32_t g_active_thread_vaddr = 0x801A28E8u;
+static constexpr uint32_t kThpVideoDecoder = 0x800D611Cu;
+static constexpr uint32_t kThpAudioDecoder = 0x800D6F70u;
+static constexpr uint32_t kThpFileRead = 0x800D74F0u;
 
 static void stop_and_join_all_coop_threads() {
     for (auto& kv : g_coop_threads) {
@@ -101,7 +109,7 @@ static void stop_and_join_all_coop_threads() {
     g_coop_threads.clear();
 }
 
-static void run_coop_thread_step(const std::shared_ptr<GcCoopThread>& t, Memory& mem) {
+static void run_coop_thread_step(std::shared_ptr<GcCoopThread> t, Memory& mem) {
     if (!t || t->terminated) return;
     t->mem_ptr = &mem;
     if (!t->started) {
@@ -109,6 +117,7 @@ static void run_coop_thread_step(const std::shared_ptr<GcCoopThread>& t, Memory&
         t->turn_is_task = true;
         t->worker = std::thread([t]() {
             tls_current_coop_thread = t.get();
+            Memory::active_instance() = t->mem_ptr;
             {
                 std::unique_lock<std::mutex> lk(t->mtx);
                 t->cv_task.wait(lk, [&]() { return t->turn_is_task || t->cancel_req; });
@@ -126,6 +135,7 @@ static void run_coop_thread_step(const std::shared_ptr<GcCoopThread>& t, Memory&
                 t->turn_is_task = false;
             }
             t->cv_main.notify_all();
+            Memory::active_instance() = nullptr;
             tls_current_coop_thread = nullptr;
         });
     } else {
@@ -365,6 +375,10 @@ static void hle_OSSetCurrentHeap(PPCContext& ctx, Memory& mem) {
 }
 
 static void hle_OSAllocFromHeap(PPCContext& ctx, Memory& mem) {
+    if (ctx.r[4] > kGcRamSize - 32u) {
+        ctx.r[3] = 0u;
+        return;
+    }
     uint32_t h       = ctx.r[3];
     uint32_t user_sz = (ctx.r[4] + 31u) & ~31u;
     if (user_sz == 0u) user_sz = 32u;
@@ -385,9 +399,9 @@ static void hle_OSAllocFromHeap(PPCContext& ctx, Memory& mem) {
         uint32_t steps = 0u;
         uint32_t total_free   = 0u;
         uint32_t largest_free = 0u;
-        while (cell != 0u && cell >= hs.start && cell + 32u <= hs.end && steps < 65536u) {
+        while (cell != 0u && cell >= hs.start && cell < hs.end && hs.end - cell >= 32u && steps < 65536u) {
             uint32_t cell_sz = mem.read_u32(cell + 8u);
-            if (cell_sz < 32u || cell + cell_sz > hs.end) break;
+            if (cell_sz < 32u || cell_sz > hs.end - cell) break;
             total_free += cell_sz;
             if (cell_sz > largest_free) largest_free = cell_sz;
             if (req <= cell_sz) {
@@ -428,7 +442,8 @@ static void hle_OSAllocFromHeap(PPCContext& ctx, Memory& mem) {
         return;
     }
 
-    if (g_heap_cursor + req >= g_arena_hi) {
+    if (g_heap_cursor >= g_arena_hi || req >= g_arena_hi - g_heap_cursor ||
+        req > Memory::ram_bytes_remaining(g_heap_cursor)) {
         ctx.r[3] = 0u;
         return;
     }
@@ -448,12 +463,12 @@ static void hle_OSFreeToHeap(PPCContext& ctx, Memory& mem) {
     uint32_t cell    = ptr - 32u;
     uint32_t hd      = g_heap_base + h * 12u;
     uint32_t cell_sz = mem.read_u32(cell + 8u);
-    if (cell_sz < 64u || cell + cell_sz > hs.end || (cell_sz & 31u) != 0u) return;
+    if (cell_sz < 64u || cell_sz > hs.end - cell || (cell_sz & 31u) != 0u) return;
 
     uint32_t prev = mem.read_u32(cell + 0u);
     uint32_t next = mem.read_u32(cell + 4u);
     bool linked_head = (prev == 0u && mem.read_u32(hd + 8u) == cell);
-    bool linked_mid  = (prev >= hs.start && prev + 32u <= hs.end && mem.read_u32(prev + 4u) == cell);
+    bool linked_mid  = (prev >= hs.start && prev < hs.end && hs.end - prev >= 32u && mem.read_u32(prev + 4u) == cell);
     if (!linked_head && !linked_mid) return;
 
     if (next != 0u) mem.write_u32(next + 0u, prev);
@@ -502,9 +517,9 @@ static void hle_OSCheckHeap(PPCContext& ctx, Memory& mem) {
         uint32_t cell  = mem.read_u32(hd + 4u);
         uint32_t free_bytes = 0u;
         uint32_t steps = 0u;
-        while (cell != 0u && cell >= hs.start && cell + 32u <= hs.end && steps < 65536u) {
+        while (cell != 0u && cell >= hs.start && cell < hs.end && hs.end - cell >= 32u && steps < 65536u) {
             uint32_t sz = mem.read_u32(cell + 8u);
-            if (sz < 32u || cell + sz > hs.end) break;
+            if (sz < 32u || sz > hs.end - cell) break;
             free_bytes += (sz - 32u);
             cell = mem.read_u32(cell + 4u);
             ++steps;
@@ -546,6 +561,197 @@ static void hle_OSSignalSemaphore(PPCContext& ctx, Memory& mem) {
     } else {
         ctx.r[3] = 0u;
     }
+}
+
+static bool hle_mq_put(Memory& mem, uint32_t q, uint32_t msg, bool jam) {
+    if (!mem.is_valid_range(q, 0x20u)) return false;
+    const uint32_t arr  = mem.read_u32(q + 0x10u);
+    const uint32_t cap  = mem.read_u32(q + 0x14u);
+    const uint32_t used = mem.read_u32(q + 0x1Cu);
+    if (cap == 0u || used >= cap || arr == 0u ||
+        !mem.is_valid_range(arr, static_cast<size_t>(cap) * 4u)) return false;
+    uint32_t first = mem.read_u32(q + 0x18u) % cap;
+    uint32_t slot  = 0u;
+    if (jam) {
+        first = (first + cap - 1u) % cap;
+        mem.write_u32(q + 0x18u, first);
+        slot = first;
+    } else {
+        slot = (first + used) % cap;
+    }
+    mem.write_u32(arr + slot * 4u, msg);
+    mem.write_u32(q + 0x1Cu, used + 1u);
+    return true;
+}
+
+static bool hle_mq_get(Memory& mem, uint32_t q, uint32_t out_ptr) {
+    if (!mem.is_valid_range(q, 0x20u)) return false;
+    const uint32_t arr  = mem.read_u32(q + 0x10u);
+    const uint32_t cap  = mem.read_u32(q + 0x14u);
+    const uint32_t used = mem.read_u32(q + 0x1Cu);
+    if (cap == 0u || used == 0u || used > cap || arr == 0u ||
+        !mem.is_valid_range(arr, static_cast<size_t>(cap) * 4u)) return false;
+    const uint32_t first = mem.read_u32(q + 0x18u) % cap;
+    const uint32_t val   = mem.read_u32(arr + first * 4u);
+    if (out_ptr != 0u && Memory::ram_bytes_remaining(out_ptr) >= 4u) {
+        mem.write_u32(out_ptr, val);
+    }
+    mem.write_u32(q + 0x18u, (first + 1u) % cap);
+    mem.write_u32(q + 0x1Cu, used - 1u);
+    return true;
+}
+
+void pump_thp_audio_decode_if_ready(PPCContext& ctx, Memory& mem) {
+    static thread_local bool tl_pumping_thp_audio = false;
+    if (tl_pumping_thp_audio) return;
+
+    // Verified GPNE08 OSMessageQueue addresses from thpmovie.obj:
+    // ReadedBufferQueue      = 0x801C7560 (0x801C0000 + 30048)
+    // ReadedBufferQueue2     = 0x801C7580 (0x801C0000 + 30080)
+    // FreeAudioBufferQueue   = 0x801C7420 (0x801C0000 + 29728)
+    // DecodedAudioBufferQueue= 0x801C7440 (0x801C0000 + 29760)
+    constexpr uint32_t kReadedQ       = 0x801C7560u;
+    constexpr uint32_t kReadedQ2      = 0x801C7580u;
+    constexpr uint32_t kFreeAudioQ    = 0x801C7420u;
+    constexpr uint32_t kDecodedAudioQ = 0x801C7440u;
+
+    constexpr uint32_t kMovieWorkPtr = 0x8026E7B8u; // pM
+    const uint32_t movie = mem.read_u32(kMovieWorkPtr);
+    if (movie < kGcRamBase || !mem.is_valid_range(movie, 15u) ||
+        mem.read_u8(movie + 13u) != 0u || mem.read_u8(movie + 14u) == 0u) {
+        return;
+    }
+
+    tl_pumping_thp_audio = true;
+    for (int iter = 0; iter < 4; ++iter) {
+        const uint32_t readed_cnt  = mem.read_u32(kReadedQ + 0x1Cu);
+        const uint32_t free_aud    = mem.read_u32(kFreeAudioQ + 0x1Cu);
+        const uint32_t dec_aud     = mem.read_u32(kDecodedAudioQ + 0x1Cu);
+        const uint32_t dec_cap     = mem.read_u32(kDecodedAudioQ + 0x14u);
+        const uint32_t video_used = mem.read_u32(kReadedQ2 + 0x1Cu);
+        const uint32_t video_cap = mem.read_u32(kReadedQ2 + 0x14u);
+        const uint32_t video_arr = mem.read_u32(kReadedQ2 + 0x10u);
+        if (readed_cnt == 0u || free_aud == 0u || dec_aud >= dec_cap || video_used >= video_cap || video_arr == 0u ||
+            !mem.is_valid_range(video_arr, static_cast<size_t>(video_cap) * 4u)) {
+            break;
+        }
+        // ThpAudioDecode consumes a free PCM buffer. The producer frame belongs to this pump
+        // until it forwards the frame to the video decoder, just as in ThpAudioDecoder.
+        const uint32_t arr   = mem.read_u32(kReadedQ + 0x10u);
+        const uint32_t cap   = mem.read_u32(kReadedQ + 0x14u);
+        const uint32_t first = mem.read_u32(kReadedQ + 0x18u);
+        if (cap == 0u || arr == 0u || !mem.is_valid_range(arr, static_cast<size_t>(cap) * 4u)) {
+            break;
+        }
+        const uint32_t rb = mem.read_u32(arr + (first % cap) * 4u);
+        if (!hle_mq_get(mem, kReadedQ, 0u)) break;
+        if (rb < kGcRamBase || !mem.is_valid_range(rb, 8u) ||
+            mem.read_u32(rb) < kGcRamBase || !mem.is_valid_range(mem.read_u32(rb), 8u)) {
+            continue;
+        }
+
+        {
+            const uint32_t saved_r0  = ctx.r[0];
+            uint32_t       saved_vol[10]{};
+            for (int k = 0; k < 10; ++k) saved_vol[k] = ctx.r[3 + k];
+            const uint32_t saved_lr  = ctx.lr;
+            const uint32_t saved_ctr = ctx.ctr;
+            const uint32_t saved_xer = ctx.xer;
+            const uint32_t saved_cr  = ctx.pack_cr();
+
+            ctx.r[3] = rb;
+            ctx.lr   = 0u;
+            ctx.call_indirect(0x800D6F98u, mem); // ThpAudioDecode(THPReadBuff*)
+
+            ctx.r[0] = saved_r0;
+            for (int k = 0; k < 10; ++k) ctx.r[3 + k] = saved_vol[k];
+            ctx.lr   = saved_lr;
+            ctx.ctr  = saved_ctr;
+            ctx.xer  = saved_xer;
+            ctx.unpack_cr(0xFFu, saved_cr);
+        }
+        hle_mq_put(mem, kReadedQ2, rb, false);
+    }
+    tl_pumping_thp_audio = false;
+}
+
+void step_ready_coop_threads(PPCContext& ctx, Memory& mem) {
+    if (tls_current_coop_thread != nullptr) {
+        return;
+    }
+    pump_thp_audio_decode_if_ready(ctx, mem);
+    // THP workers yield at their buffer boundaries. Capcom TaskExec threads are driven by Scheduler separately.
+    std::vector<std::shared_ptr<GcCoopThread>> snapshot;
+    snapshot.reserve(g_coop_threads.size());
+    for (auto& kv : g_coop_threads) {
+        auto& t = kv.second;
+        if (t && (t->entry_vaddr == kThpFileRead || t->entry_vaddr == kThpVideoDecoder)) {
+            snapshot.push_back(t);
+        }
+    }
+    // Refill the read queue before testing whether the video consumer can make progress.
+    std::sort(snapshot.begin(), snapshot.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs->entry_vaddr > rhs->entry_vaddr;
+    });
+    for (auto& t : snapshot) {
+        if (t->terminated || !t->started || !t->sleeping || mem.read_u32(t->sleep_queue + 0x1Cu) == 0u) continue;
+        uint32_t prev_active = g_active_thread_vaddr;
+        g_active_thread_vaddr = t->thread_vaddr;
+        run_coop_thread_step(t, mem);
+        g_active_thread_vaddr = prev_active;
+        if (t->entry_vaddr == kThpFileRead) {
+            pump_thp_audio_decode_if_ready(ctx, mem);
+        }
+        flush_pending_hle_callbacks(ctx, mem);
+    }
+}
+
+static void hle_OSSleepThread(PPCContext& ctx, Memory& mem);
+static void hle_OSWakeupThread(PPCContext& ctx, Memory& mem);
+
+static void hle_OSInitMessageQueue(PPCContext& ctx, Memory& mem) {
+    const uint32_t q = ctx.r[3];
+    if (mem.is_valid_range(q, 0x20u)) {
+        for (uint32_t o = 0u; o < 0x20u; o += 4u) mem.write_u32(q + o, 0u);
+        mem.write_u32(q + 0x10u, ctx.r[4]); // msgArray
+        mem.write_u32(q + 0x14u, ctx.r[5]); // msgCount
+    }
+}
+
+static void hle_OSSendOrJamMessage(PPCContext& ctx, Memory& mem, bool jam) {
+    const uint32_t q     = ctx.r[3];
+    const uint32_t msg   = ctx.r[4];
+    const bool     block = (ctx.r[5] & 1u) != 0u;
+    if (hle_mq_put(mem, q, msg, jam)) {
+        ctx.r[3] = 1u;
+        return;
+    }
+    if (!block) {
+        ctx.r[3] = 0u;
+        return;
+    }
+    flush_pending_hle_callbacks(ctx, mem);
+    ctx.r[3] = hle_mq_put(mem, q, msg, jam) ? 1u : 1u;
+}
+
+static void hle_OSReceiveMessage(PPCContext& ctx, Memory& mem) {
+    const uint32_t q       = ctx.r[3];
+    const uint32_t out_ptr = ctx.r[4];
+    const bool     block   = (ctx.r[5] & 1u) != 0u;
+    if (hle_mq_get(mem, q, out_ptr)) {
+        ctx.r[3] = 1u;
+        return;
+    }
+    if (!block) {
+        ctx.r[3] = 0u;
+        return;
+    }
+    flush_pending_hle_callbacks(ctx, mem);
+    if (hle_mq_get(mem, q, out_ptr)) {
+        ctx.r[3] = 1u;
+        return;
+    }
+    ctx.r[3] = 1u;
 }
 
 static void hle_OSGetSemaphoreCount(PPCContext& ctx, Memory& mem) {
@@ -605,6 +811,14 @@ static void hle_OSResumeThread(PPCContext& ctx, Memory& mem) {
     uint32_t thread_va = ctx.r[3];
     auto it = g_coop_threads.find(thread_va);
     if (it != g_coop_threads.end() && it->second && !it->second->terminated) {
+        // ThpAudioDecoder (0x800D6F70) is an infinite blocking-queue loop; drive it synchronously
+        // via pump_thp_audio_decode_if_ready so non-blocking OSMessageQueue never spins on empty queues.
+        if (it->second->entry_vaddr == kThpAudioDecoder) {
+            it->second->started = true;
+            pump_thp_audio_decode_if_ready(ctx, mem);
+            ctx.r[3] = 1u;
+            return;
+        }
         uint32_t prev_active = g_active_thread_vaddr;
         g_active_thread_vaddr = thread_va;
         run_coop_thread_step(it->second, mem);
@@ -614,19 +828,27 @@ static void hle_OSResumeThread(PPCContext& ctx, Memory& mem) {
     ctx.r[3] = 1u;
 }
 
+static void yield_coop_thread(GcCoopThread& thread, uint32_t queue) {
+    std::unique_lock<std::mutex> lock(thread.mtx);
+    thread.sleep_queue  = queue;
+    thread.sleeping     = true;
+    thread.turn_is_task = false;
+    thread.cv_main.notify_all();
+    thread.cv_task.wait(lock, [&]() { return thread.turn_is_task || thread.cancel_req; });
+    if (thread.cancel_req) throw GcThreadExitSignal{};
+}
+
+void wait_for_thp_worker_queue(const Memory& mem, uint32_t queue) {
+    auto* thread = tls_current_coop_thread;
+    if (!thread || (thread->entry_vaddr != kThpVideoDecoder && thread->entry_vaddr != kThpFileRead)) return;
+    while (mem.read_u32(queue + 0x1Cu) == 0u) {
+        yield_coop_thread(*thread, queue);
+    }
+}
+
 static void hle_OSSleepThread(PPCContext& ctx, Memory& mem) {
-    uint32_t queue_va = ctx.r[3];
     if (tls_current_coop_thread != nullptr) {
-        GcCoopThread* t = tls_current_coop_thread;
-        std::unique_lock<std::mutex> lk(t->mtx);
-        t->sleep_queue  = queue_va;
-        t->sleeping     = true;
-        t->turn_is_task = false;
-        t->cv_main.notify_all();
-        t->cv_task.wait(lk, [&]() { return t->turn_is_task || t->cancel_req; });
-        if (t->cancel_req) {
-            throw GcThreadExitSignal{};
-        }
+        yield_coop_thread(*tls_current_coop_thread, ctx.r[3]);
     } else {
         flush_pending_hle_callbacks(ctx, mem);
     }
@@ -636,7 +858,7 @@ static void hle_OSWakeupThread(PPCContext& ctx, Memory& mem) {
     uint32_t queue_va = ctx.r[3];
     for (auto& kv : g_coop_threads) {
         auto& t = kv.second;
-        if (t && !t->terminated && t->sleeping && t->sleep_queue == queue_va) {
+        if (t && t.get() != tls_current_coop_thread && !t->terminated && t->sleeping && t->sleep_queue == queue_va) {
             uint32_t prev_active = g_active_thread_vaddr;
             g_active_thread_vaddr = t->thread_vaddr;
             run_coop_thread_step(t, mem);
@@ -775,6 +997,9 @@ static void hle_DVDReadAsyncPrio(PPCContext& ctx, Memory& mem) {
             if (!data.empty()) {
                 mem.write_bytes(dst_addr, data.data(), data.size());
                 bytes_read = static_cast<int32_t>(data.size());
+                global_gx_3d_interface().invalidate_texture_cache();
+            } else if (length == 0u && iso->get_file_by_entrynum(entrynum)) {
+                bytes_read = 0;
             }
         }
         mem.write_u32(file_info + 36u, static_cast<uint32_t>((std::max)(bytes_read, 0)));
@@ -805,6 +1030,9 @@ static void hle_DVDReadPrio(PPCContext& ctx, Memory& mem) {
             if (!data.empty()) {
                 mem.write_bytes(dst_addr, data.data(), data.size());
                 bytes_read = static_cast<int32_t>(data.size());
+                global_gx_3d_interface().invalidate_texture_cache();
+            } else if (length == 0u && iso->get_file_by_entrynum(entrynum)) {
+                bytes_read = 0;
             }
         }
         mem.write_u32(file_info + 12u, 0u);
@@ -824,7 +1052,8 @@ static void hle_LzsDecode(PPCContext& ctx, Memory& mem) {
     // r3 = dst, r4 = src (big-endian header: [0]=decomp_sz, [4]=bitstream_sz, [8]=unk, [12..]=bits+data)
     uint32_t dst_va = ctx.r[3];
     uint32_t src_va = ctx.r[4];
-    if (!mem.is_valid_range(src_va, 12u)) {
+    const size_t max_src = Memory::ram_bytes_remaining(src_va);
+    if (src_va == 0u || max_src < 12u) {
         PN03_LOGF(LogLevel::Warn, "LZS", "Invalid src_va=0x%08X dst_va=0x%08X", src_va, dst_va);
         ctx.r[3] = 0u;
         return;
@@ -837,8 +1066,7 @@ static void hle_LzsDecode(PPCContext& ctx, Memory& mem) {
         ctx.r[3] = 0u;
         return;
     }
-    size_t max_src = static_cast<size_t>((kGcRamBase + kGcRamSize) - src_va);
-    if (static_cast<size_t>(bitstream_sz) + 12u >= max_src) {
+    if (bitstream_sz == 0u || bitstream_sz >= max_src - 12u) {
         PN03_LOGF(LogLevel::Warn, "LZS", "Truncated LZS src=0x%08X bit_sz=%u max_src=%zu",
                   src_va, bitstream_sz, max_src);
         ctx.r[3] = 0u;
@@ -848,34 +1076,28 @@ static void hle_LzsDecode(PPCContext& ctx, Memory& mem) {
     const uint8_t* src = mem.raw_ptr(src_va);
     uint8_t* dst = mem.raw_ptr(dst_va);
     size_t bit_ptr = 12u;
-    size_t data_ptr = 12u + static_cast<size_t>(bitstream_sz);
-    uint8_t cur_bits = src[bit_ptr];
+    const size_t bits_end = 12u + static_cast<size_t>(bitstream_sz);
+    size_t data_ptr = bits_end;
     int bit_idx = 7;
 
     auto get_bit = [&]() -> int {
-        int b;
-        if (bit_idx == 0) {
-            b = cur_bits & 1;
-            bit_idx = 7;
-            ++bit_ptr;
-            cur_bits = (bit_ptr < max_src) ? src[bit_ptr] : 0;
-        } else {
-            b = (cur_bits >> bit_idx) & 1;
-            --bit_idx;
-        }
+        if (bit_ptr == bits_end) return -1;
+        const int b = (src[bit_ptr] >> bit_idx) & 1;
+        if (bit_idx-- == 0) { bit_idx = 7; ++bit_ptr; }
         return b;
     };
 
     size_t out_pos = 0;
-    while (data_ptr < max_src) {
-        if (get_bit() == 1) {
-            if (out_pos < decomp_sz) {
-                dst[out_pos++] = src[data_ptr++];
-            } else {
-                ++data_ptr;
-                break;
-            }
-        } else if (get_bit() == 1) {
+    while (out_pos < decomp_sz && data_ptr < max_src) {
+        const int literal = get_bit();
+        if (literal < 0) break;
+        if (literal == 1) {
+            dst[out_pos++] = src[data_ptr++];
+            continue;
+        }
+        const int long_match = get_bit();
+        if (long_match < 0) break;
+        if (long_match == 1) {
             if (data_ptr + 1u >= max_src) break;
             uint8_t b0 = src[data_ptr];
             uint8_t b1 = src[data_ptr + 1u];
@@ -884,7 +1106,8 @@ static void hle_LzsDecode(PPCContext& ctx, Memory& mem) {
             uint32_t len3 = b0 & 7u;
             uint32_t match_len = 0;
             if (len3 == 0u) {
-                uint8_t ext = (data_ptr < max_src) ? src[data_ptr++] : 0u;
+                if (data_ptr == max_src) break;
+                uint8_t ext = src[data_ptr++];
                 if (dist == 0u) break;
                 match_len = static_cast<uint32_t>(ext) + 9u;
             } else {
@@ -897,7 +1120,7 @@ static void hle_LzsDecode(PPCContext& ctx, Memory& mem) {
         } else {
             int bc = get_bit();
             int bd = get_bit();
-            if (data_ptr >= max_src) break;
+            if (bc < 0 || bd < 0 || data_ptr >= max_src) break;
             uint32_t dist = src[data_ptr++];
             uint32_t match_len = static_cast<uint32_t>((bc << 1) | bd) + 2u;
             for (uint32_t k = 0; k < match_len; ++k) {
@@ -1305,11 +1528,17 @@ static std::string get_card_vdir_path() {
     return (fs::path(get_card_save_dir()) / "pn03_card_a.vdir").string();
 }
 
-static void card_save_vdir_locked(uint32_t chan) {
-    if (chan != 0u) return;
+static bool card_save_vdir_locked(uint32_t chan) {
+    if (chan != 0u) return false;
     const std::string vpath = get_card_vdir_path();
-    std::ofstream f(vpath, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) return;
+#ifdef _WIN32
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
+    const std::string temp = vpath + "." + std::to_string(pid) + ".tmp";
+    std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
 
     const char magic[8] = {'P', 'N', 'V', 'C', '0', '0', '0', '1'};
     f.write(magic, 8);
@@ -1344,6 +1573,14 @@ static void card_save_vdir_locked(uint32_t chan) {
             f.write(reinterpret_cast<const char*>(entry.data.data()), data_sz);
         }
     }
+    f.close();
+    std::error_code ec;
+    if (f) {
+        fs::rename(temp, vpath, ec);
+        if (!ec) return true;
+    }
+    fs::remove(temp, ec);
+    return false;
 }
 
 static void card_ensure_slot_locked(uint32_t chan) {
@@ -1373,11 +1610,11 @@ static void card_ensure_slot_locked(uint32_t chan) {
         if (!f.good()) break;
         if (!used) continue;
 
-        auto& entry = slot.files[i];
+        VirtualCardFile entry{};
         entry.in_use = true;
         uint32_t name_len = 0u;
         f.read(reinterpret_cast<char*>(&name_len), sizeof(name_len));
-        name_len = (std::min)(name_len, 64u);
+        if (!f || name_len > 64u) break;
         entry.file_name.resize(name_len);
         if (name_len > 0u) f.read(entry.file_name.data(), name_len);
         f.read(entry.game_code, 4);
@@ -1396,11 +1633,13 @@ static void card_ensure_slot_locked(uint32_t chan) {
         f.read(reinterpret_cast<char*>(&entry.offset_data), sizeof(entry.offset_data));
         uint32_t data_sz = 0u;
         f.read(reinterpret_cast<char*>(&data_sz), sizeof(data_sz));
-        data_sz = (std::min)(data_sz, 0x200000u);
+        if (!f || data_sz > 0x200000u || entry.length > 0x200000u) break;
         entry.data.resize(data_sz);
         if (data_sz > 0u) {
             f.read(reinterpret_cast<char*>(entry.data.data()), data_sz);
         }
+        if (!f) break;
+        slot.files[i] = std::move(entry);
     }
 }
 
@@ -1596,10 +1835,16 @@ static void hle_CARDFormat(PPCContext& ctx, Memory& mem, bool is_async) {
         std::lock_guard<std::mutex> lk(g_card_mtx);
         res = card_validate_channel(chan, false);
         if (res == kCardResultReady) {
-            g_card_slots[chan].files.assign(kCardMaxFiles, VirtualCardFile{});
-            g_card_slots[chan].mounted     = true;
-            g_card_slots[chan].last_result = kCardResultReady;
-            card_save_vdir_locked(static_cast<uint32_t>(chan));
+            auto& slot = g_card_slots[chan];
+            std::vector<VirtualCardFile> blank(kCardMaxFiles);
+            slot.files.swap(blank);
+            if (card_save_vdir_locked(static_cast<uint32_t>(chan))) {
+                slot.mounted = true;
+            } else {
+                slot.files.swap(blank);
+                res = kCardResultFatal;
+            }
+            slot.last_result = res;
         }
     }
     ctx.r[3] = static_cast<uint32_t>(res);
@@ -1670,9 +1915,12 @@ static void hle_CARDCreate(PPCContext& ctx, Memory& mem, bool is_async) {
                     entry.length      = size;
                     entry.offset_data = 0u;
                     entry.data.assign(size, 0u);
-                    card_fill_file_info(mem, fi_va, chan, free_idx, size);
-                    card_save_vdir_locked(0u);
-                    res = kCardResultReady;
+                    if (card_save_vdir_locked(0u)) {
+                        card_fill_file_info(mem, fi_va, chan, free_idx, size);
+                    } else {
+                        entry = VirtualCardFile{};
+                        res = kCardResultFatal;
+                    }
                 }
             }
             g_card_slots[chan].last_result = res;
@@ -1707,9 +1955,13 @@ static void hle_CARDDelete(PPCContext& ctx, Memory& mem, bool by_fileno, bool is
                 file_no = card_find_file_locked(0u, mem.read_cstring(ctx.r[4], 32u));
             }
             if (file_no >= 0 && static_cast<uint32_t>(file_no) < kCardMaxFiles && g_card_slots[0].files[file_no].in_use) {
-                g_card_slots[0].files[file_no] = VirtualCardFile{};
-                card_save_vdir_locked(0u);
-                res = kCardResultReady;
+                auto& entry = g_card_slots[0].files[file_no];
+                auto previous = std::move(entry);
+                entry = VirtualCardFile{};
+                if (!card_save_vdir_locked(0u)) {
+                    entry = std::move(previous);
+                    res = kCardResultFatal;
+                }
             } else {
                 res = kCardResultNoFile;
             }
@@ -1742,25 +1994,32 @@ static void hle_CARDWrite(PPCContext& ctx, Memory& mem, bool is_async) {
             if (chan != 0 || file_no < 0 || static_cast<uint32_t>(file_no) >= kCardMaxFiles ||
                 !g_card_slots[0].files[file_no].in_use) {
                 res = kCardResultNoFile;
-            } else if (!mem.is_valid_range(buf_vaddr, length) || length > 0x200000u) {
+            } else if (!mem.is_valid_range(buf_vaddr, length) || offset > 0x200000u ||
+                       length > 0x200000u - offset) {
                 res = kCardResultFatal;
             } else {
                 auto& entry = g_card_slots[0].files[file_no];
-                if (offset + length > entry.data.size()) {
+                auto previous = entry;
+                if (length > 0u && offset + length > entry.data.size()) {
                     entry.data.resize(offset + length, 0u);
                     entry.length = static_cast<uint32_t>(entry.data.size());
                 }
                 if (length > 0u) {
                     std::memcpy(entry.data.data() + offset, mem.raw_ptr(buf_vaddr), length);
                 }
-                g_card_slots[0].last_xfer_bytes = length;
-                card_save_vdir_locked(0u);
-                res = kCardResultReady;
+                if (card_save_vdir_locked(0u)) {
+                    g_card_slots[0].last_xfer_bytes = length;
+                } else {
+                    entry = std::move(previous);
+                    g_card_slots[0].last_xfer_bytes = 0u;
+                    res = kCardResultFatal;
+                }
             }
             g_card_slots[0].last_result = res;
         } else {
             // Backward-compatible direct raw-card fallback when CARDWriteAsync is called on un-opened CARDFileInfo
-            if (mem.is_valid_range(buf_vaddr, length) && length > 0u && length <= 0x200000u) {
+            if (mem.is_valid_range(buf_vaddr, length) && length > 0u &&
+                offset < 0x200000u && length <= 0x200000u - offset) {
                 const std::string spath = get_card_save_path();
                 std::fstream f(spath, std::ios::in | std::ios::out | std::ios::binary);
                 if (!f.is_open()) {
@@ -1769,10 +2028,16 @@ static void hle_CARDWrite(PPCContext& ctx, Memory& mem, bool is_async) {
                 if (f.is_open()) {
                     f.seekp(offset, std::ios::beg);
                     f.write(reinterpret_cast<const char*>(mem.raw_ptr(buf_vaddr)), length);
+                    f.close();
+                    if (!f) res = kCardResultFatal;
+                } else {
+                    res = kCardResultFatal;
                 }
+            } else if (length != 0u) {
+                res = kCardResultFatal;
             }
-            g_card_slots[0].last_xfer_bytes = length;
-            g_card_slots[0].last_result     = kCardResultReady;
+            g_card_slots[0].last_xfer_bytes = res == kCardResultReady ? length : 0u;
+            g_card_slots[0].last_result = res;
         }
     }
     ctx.r[3] = static_cast<uint32_t>(res);
@@ -1886,6 +2151,7 @@ static void hle_CARDSetStatus(PPCContext& ctx, Memory& mem, bool is_async) {
                 res = kCardResultNoFile;
             } else if (stat_va >= kGcRamBase && mem.is_valid_range(stat_va, 0x3Cu)) {
                 auto& entry = g_card_slots[0].files[file_no];
+                auto previous = entry;
                 const std::string new_name = mem.read_cstring(stat_va + 0x00u, 32u);
                 if (!new_name.empty()) entry.file_name = new_name;
                 entry.time_sec      = mem.read_u32(stat_va + 0x24u);
@@ -1894,8 +2160,10 @@ static void hle_CARDSetStatus(PPCContext& ctx, Memory& mem, bool is_async) {
                 entry.icon_format   = mem.read_u16(stat_va + 0x34u);
                 entry.icon_speed    = mem.read_u16(stat_va + 0x36u);
                 entry.comment_addr  = mem.read_u32(stat_va + 0x38u);
-                card_save_vdir_locked(0u);
-                res = kCardResultReady;
+                if (!card_save_vdir_locked(0u)) {
+                    entry = std::move(previous);
+                    res = kCardResultFatal;
+                }
             } else {
                 res = kCardResultFatal;
             }
@@ -2525,7 +2793,7 @@ static void hle_strncpy(PPCContext& ctx, Memory& mem) {
     uint32_t dst = ctx.r[3], src = ctx.r[4], n = ctx.r[5];
     if (n > 0 && mem.is_valid_range(dst, n) && mem.is_valid_range(src, 1u)) {
         size_t i = 0;
-        for (; i < n; ++i) {
+        for (; i < n && mem.is_valid_range(src, i + 1); ++i) {
             uint8_t ch = mem.read_u8(src + static_cast<uint32_t>(i));
             mem.write_u8(dst + static_cast<uint32_t>(i), ch);
             if (ch == 0) break;
@@ -2864,6 +3132,31 @@ static void hle_OSGetFontTexel(PPCContext& ctx, Memory& mem) {
     ctx.r[3] = str_vaddr + 1u;
 }
 
+static void hle_SndSoftReset(PPCContext& ctx, Memory& mem) {
+    PPCContext sound_ctx = ctx;
+    flush_pending_hle_callbacks(sound_ctx, mem);
+    recomp::Snd_soft_reset_req_801394EC(sound_ctx, mem);
+    global_audio_ax_interface().stop_all_voices_and_streams(mem);
+
+    // Let the guest close stream file handles, release voices and discard queued
+    // requests before systemRestartInit clears the game's sound handles.
+    // Each stream can advance through stop, close and retire in these passes.
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        recomp::cb_audio_frame_801374AC(sound_ctx, mem);
+        flush_pending_hle_callbacks(sound_ctx, mem);
+        recomp::Snd_iss_control_80137580(sound_ctx, mem);
+        recomp::Snd_soft_reset_ck_80139504(sound_ctx, mem);
+        if (sound_ctx.r[3] == 0u) break;
+    }
+
+    // Retire the old reverb buffers before SoundAllocInit reuses their heap.
+    for (uint32_t aux = 0; aux < 2; ++aux) {
+        sound_ctx.r[3] = aux;
+        sound_ctx.r[4] = 0u;
+        recomp::Snd_efx_req_80136F3C(sound_ctx, mem);
+    }
+}
+
 bool dispatch_recompiled_function(uint32_t target_vaddr, PPCContext& ctx, Memory& mem) {
     const bool trace_or_dbg = g_hle_call_trace || global_logger().should_log(LogLevel::Debug);
     struct DepthGuard {
@@ -3041,9 +3334,10 @@ bool dispatch_recompiled_function(uint32_t target_vaddr, PPCContext& ctx, Memory
         case 0x800FB178u: case 0x800FB3C4u: // OSInitMutex / OSTryLockMutex
             ctx.r[3] = 1u;
             return true;
-        case 0x800F5C04u: case 0x800F5C64u: case 0x800F5D2Cu: // OSInitMessageQueue / OSSendMessage / OSReceiveMessage
-            ctx.r[3] = 1u;
-            return true;
+        case 0x800F5C04u: hle_OSInitMessageQueue(ctx, mem);            return true; // OSInitMessageQueue
+        case 0x800F5C64u: hle_OSSendOrJamMessage(ctx, mem, false);     return true; // OSSendMessage
+        case 0x800F5D2Cu: hle_OSReceiveMessage(ctx, mem);              return true; // OSReceiveMessage
+        case 0x800F5E08u: hle_OSSendOrJamMessage(ctx, mem, true);      return true; // OSJamMessage
         // EXI hardware guards (Dolphin SDK EXI* returns BOOL TRUE=1 on success; 0 causes __OSReadROM / EXILock spin!)
         case 0x800FC228u: case 0x800FC4BCu: case 0x800FC6F8u: case 0x800FC778u:
         case 0x800FCAC8u: case 0x800FCBF4u: case 0x800FD288u: case 0x800FD37Cu:
@@ -3166,12 +3460,23 @@ bool dispatch_recompiled_function(uint32_t target_vaddr, PPCContext& ctx, Memory
         case 0x800F87F8u: return true;                       // OSInitThreadQueue
         case 0x800F8808u: ctx.r[3] = g_active_thread_vaddr; return true; // OSGetCurrentThread
         case 0x800F8904u: case 0x800F8944u: ctx.r[3] = 1u; return true;  // OSDisable/EnableScheduler
+        case 0x800F6500u: ctx.r[3] = 0u; return true; // OSResetSystem (entry point; soft-reset handled in launcher_main)
+        case 0x801394ECu: hle_SndSoftReset(ctx, mem); return true; // Snd_soft_reset_req
+        case 0x80139504u: ctx.r[3] = 0u; return true; // Snd_soft_reset_ck (entry point; returns 0=complete immediately)
+        case 0x800F6920u: ctx.r[3] = 0u; return true; // OSGetResetButtonState (entry point; hardware reset button idle)
         case 0x800F8F74u: flush_pending_hle_callbacks(ctx, mem); return true; // OSYieldThread
         case 0x800F8FB0u: hle_OSCreateThread(ctx, mem);      return true;
         case 0x800F9198u: hle_OSExitThread(ctx, mem);        return true;
         case 0x800F927Cu: hle_OSCancelThread(ctx, mem);      return true;
         case 0x800F9618u: hle_OSResumeThread(ctx, mem);      return true;
-        case 0x800F98A0u: ctx.r[3] = 1u; return true;        // OSSuspendThread
+        case 0x800F98A0u: // OSSuspendThread
+            if (tls_current_coop_thread && tls_current_coop_thread->entry_vaddr == kThpFileRead &&
+                tls_current_coop_thread->thread_vaddr == ctx.r[3]) {
+                // ThpFileRead suspends itself at EOF, and ThpMovieClose later cancels the thread.
+                throw GcThreadExitSignal{};
+            }
+            ctx.r[3] = 1u;
+            return true;
         case 0x800F9A10u: hle_OSSleepThread(ctx, mem);       return true;
         case 0x800F9AFCu: hle_OSWakeupThread(ctx, mem);      return true;
         case 0x800FA58Cu: hle_OSClearStack(ctx, mem);        return true;

@@ -7,6 +7,8 @@
 #include "pn03_gx_3d_interface.hpp"
 #include "pn03_logger.hpp"
 #include "pn03_runtime.hpp"
+#include <charconv>
+#include <string_view>
 #include "pn03_symbols.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -54,6 +56,9 @@ public:
 
     ~WinPortApplication() {
         reset_hle_runtime_state(mem_);
+        if (PadXInputBridge::active_instance() == &pad_bridge_) PadXInputBridge::set_active_instance(nullptr);
+        if (LocalizationOverlay::active_instance() == &loc_overlay_) LocalizationOverlay::set_active_instance(nullptr);
+        global_audio_ax_interface().shutdown_audio_device();
     }
 
     bool use_vulkan_backend() const noexcept {
@@ -277,31 +282,38 @@ public:
                 }
                 dispatch_recompiled_function(0x800DC780u, ctx_, mem_); // ClearOt
 
-                // Clear system stop bits (r0 & ~0x38080019) before running Scheduler
+                // BUG-06 fix: preserve bit 0x08000000u (Exit Game / soft-reset flag set by optionReset)
                 uint32_t pG_s = mem_.read_u32(recomp::sym_addr::kSda_pG);
                 if (pG_s >= kGcRamBase) {
                     uint32_t sys_flags = mem_.read_u32(pG_s + 292u);
-                    mem_.write_u32(pG_s + 292u, sys_flags & ~0x38080019u);
+                    mem_.write_u32(pG_s + 292u, sys_flags & ~0x30080019u);
                 }
                 apply_runtime_cheats(cfg_, mem_);
 
-                if (t_frame) std::cerr << "[TRACE f=" << f << "] Scheduler" << std::endl;
-                dispatch_recompiled_function(0x800A18E4u, ctx_, mem_); // Scheduler
-                flush_pending_hle_callbacks(ctx_, mem_);
-                if (t_frame) std::cerr << "[TRACE f=" << f << "] Trans" << std::endl;
-                dispatch_recompiled_function(0x800D91CCu, ctx_, mem_); // Trans
-                if (t_frame) std::cerr << "[TRACE f=" << f << "] FadeControl" << std::endl;
-                dispatch_recompiled_function(0x80094480u, ctx_, mem_); // FadeControl
-                if (t_frame) std::cerr << "[TRACE f=" << f << "] CinescoMove" << std::endl;
-                dispatch_recompiled_function(0x800731DCu, ctx_, mem_); // CinescoMove
-                if (t_frame) std::cerr << "[TRACE f=" << f << "] DvdControl" << std::endl;
-                dispatch_recompiled_function(0x8007B9BCu, ctx_, mem_); // DvdControl
-                flush_pending_hle_callbacks(ctx_, mem_);
-                if (t_frame) std::cerr << "[TRACE f=" << f << "] SndWatcher" << std::endl;
-                dispatch_recompiled_function(0x800CBFB8u, ctx_, mem_); // SndWatcher
-                if (t_frame) std::cerr << "[TRACE f=" << f << "] EprintfFlush" << std::endl;
-                dispatch_recompiled_function(0x80081BE0u, ctx_, mem_); // EprintfFlush
-                apply_runtime_cheats(cfg_, mem_);
+                const bool in_thp_movie = (pG_s >= kGcRamBase && ((mem_.read_u32(pG_s + 0x148u) & 0x01000000u) != 0u));
+                if (in_thp_movie) {
+                    dispatch_recompiled_function(0x800D78ACu, ctx_, mem_); // ThpMovieWait
+                    dispatch_recompiled_function(0x8007BD5Cu, ctx_, mem_); // DvdErrCheck
+                    flush_pending_hle_callbacks(ctx_, mem_);
+                } else {
+                    if (t_frame) std::cerr << "[TRACE f=" << f << "] Scheduler" << std::endl;
+                    dispatch_recompiled_function(0x800A18E4u, ctx_, mem_); // Scheduler
+                    flush_pending_hle_callbacks(ctx_, mem_);
+                    if (t_frame) std::cerr << "[TRACE f=" << f << "] Trans" << std::endl;
+                    dispatch_recompiled_function(0x800D91CCu, ctx_, mem_); // Trans
+                    if (t_frame) std::cerr << "[TRACE f=" << f << "] FadeControl" << std::endl;
+                    dispatch_recompiled_function(0x80094480u, ctx_, mem_); // FadeControl
+                    if (t_frame) std::cerr << "[TRACE f=" << f << "] CinescoMove" << std::endl;
+                    dispatch_recompiled_function(0x800731DCu, ctx_, mem_); // CinescoMove
+                    if (t_frame) std::cerr << "[TRACE f=" << f << "] DvdControl" << std::endl;
+                    dispatch_recompiled_function(0x8007B9BCu, ctx_, mem_); // DvdControl
+                    flush_pending_hle_callbacks(ctx_, mem_);
+                    if (t_frame) std::cerr << "[TRACE f=" << f << "] SndWatcher" << std::endl;
+                    dispatch_recompiled_function(0x800CBFB8u, ctx_, mem_); // SndWatcher
+                    if (t_frame) std::cerr << "[TRACE f=" << f << "] EprintfFlush" << std::endl;
+                    dispatch_recompiled_function(0x80081BE0u, ctx_, mem_); // EprintfFlush
+                    apply_runtime_cheats(cfg_, mem_);
+                }
             }
 
             uint32_t pG_addr = mem_.read_u32(recomp::sym_addr::kSda_pG);
@@ -311,6 +323,39 @@ public:
             }
 
             dispatch_recompiled_function(0x8009D3CCu, ctx_, mem_); // Render_done
+
+            // BUG-06 fix (v2): Mirror original GameCube main() [0x8009C574..0x8009C584]:
+            // Check pG+0x124 (0x08000000u set by cOptionCtrl::optionReset @ 0x800ABE24) and pG+0xFC
+            // (set to 1 by systemSoftReset @ 0x8009D798) BEFORE calling SystemResetCheck so we never
+            // stall in systemSoftReset's Snd_soft_reset_ck spin loop, while still running SystemResetCheck
+            // when idle so the Start+X+B soft-reset combo works.
+            if (has_full_dol_data_ && pG_addr >= kGcRamBase) {
+                const uint32_t pre_reset_flags = mem_.read_u32(pG_addr + 0x124u);
+                const uint32_t pre_soft_flag   = mem_.read_u32(pG_addr + 0xFCu);
+                if ((pre_reset_flags & 0x08000000u) == 0u && pre_soft_flag == 0u) {
+                    dispatch_recompiled_function(0x8009D674u, ctx_, mem_); // SystemResetCheck
+                }
+                const uint32_t post_reset_flags = mem_.read_u32(pG_addr + 0x124u);
+                const uint32_t post_soft_flag   = mem_.read_u32(pG_addr + 0xFCu);
+                if ((post_reset_flags & 0x08000000u) != 0u || post_soft_flag != 0u) {
+                    PN03_LOGF(LogLevel::Info, "ENGINE",
+                              "Soft reset / Exit Game detected at frame %u (pG+0x124=0x%08X, pG+0xFC=%u); returning to Title_task",
+                              f, post_reset_flags, post_soft_flag);
+                    dispatch_recompiled_function(0x801394ECu, ctx_, mem_); // Snd_soft_reset_req
+                    dispatch_recompiled_function(0x8007B670u, ctx_, mem_); // DvdAllReset
+                    dispatch_recompiled_function(0x8009C65Cu, ctx_, mem_); // systemRestartInit (clears pG+0x100..+0x7CC0)
+                    flush_pending_hle_callbacks(ctx_, mem_);
+                    patch_widescreen_aspect_constants(mem_, cfg_.aspect_ratio);
+                    pad_bridge_.reset_mouse_tracking();
+                    global_gx_3d_interface().invalidate_texture_cache();
+                    ctx_.r[3] = 0u;
+                    ctx_.r[4] = 0x800D7A58u; // Title_task
+                    dispatch_recompiled_function(0x800A1B08u, ctx_, mem_); // TaskExec(0, Title_task)
+                    mem_.write_u32(pG_addr + 0x124u, mem_.read_u32(pG_addr + 0x124u) & ~0x08000000u);
+                    mem_.write_u32(pG_addr + 0xFCu, 0u);
+                }
+            }
+
             gx_renderer_.on_gx_set_viewport(0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f);
             loc_overlay_.emit_active_ui_scene_overlays(mem_);
 
@@ -382,6 +427,7 @@ public:
 
             auto& ax = global_audio_ax_interface();
             auto step_audio_slice = [&]() {
+                gx3d.service_thp_retrace(ctx_, mem_);
                 size_t audio_samples = 540u;
                 if (pace_frames || ax.has_xaudio_output()) {
                     audio_sample_accum += kSamplesPerNtscFrame;
@@ -398,7 +444,7 @@ public:
                         }
                     }
                 }
-                ax.step_audio_frame(ctx_, mem_, audio_samples);
+                ax.step_audio_frame(ctx_, mem_, gx3d.consume_vi_wait_audio_samples(audio_samples));
             };
 
             const uint32_t vi_wait = resolve_vi_wait_cadence(mem_);
@@ -483,6 +529,17 @@ int main(int argc, char** argv) {
     std::string log_level_override;
     std::string backend_override;
     uint32_t log_max_total_mb_override = 0;
+    auto read_uint_option = [&](int& i, uint32_t& out) {
+        const std::string_view name(argv[i]);
+        if (++i < argc) {
+            const std::string_view value(argv[i]);
+            const auto end = value.data() + value.size();
+            const auto result = std::from_chars(value.data(), end, out);
+            if (result.ec == std::errc{} && result.ptr == end) return true;
+        }
+        std::cerr << "[ERROR] " << name << " requires an unsigned 32-bit integer.\n";
+        return false;
+    };
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -492,8 +549,8 @@ int main(int argc, char** argv) {
             iso_override = argv[++i];
         } else if (arg == "--backend" && i + 1 < argc) {
             backend_override = argv[++i];
-        } else if (arg == "--frames" && i + 1 < argc) {
-            max_frames = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--frames") {
+            if (!read_uint_option(i, max_frames)) return 1;
             frames_explicit = true;
         } else if (arg == "--dump-frame" && i + 1 < argc) {
             dump_frame_path = argv[++i];
@@ -501,15 +558,15 @@ int main(int argc, char** argv) {
             dump_launcher_path = argv[++i];
         } else if (arg == "--trace") {
             trace = true;
-        } else if (arg == "--trace-from" && i + 1 < argc) {
-            trace_from = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--trace-from") {
+            if (!read_uint_option(i, trace_from)) return 1;
             trace = true;
         } else if (arg == "--log-dir" && i + 1 < argc) {
             log_dir_override = argv[++i];
         } else if (arg == "--log-level" && i + 1 < argc) {
             log_level_override = argv[++i];
-        } else if (arg == "--log-max-total-mb" && i + 1 < argc) {
-            log_max_total_mb_override = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--log-max-total-mb") {
+            if (!read_uint_option(i, log_max_total_mb_override)) return 1;
         } else if (arg == "--auto-start") {
             auto_start = true;
         } else if (arg == "--no-vsync") {
@@ -614,13 +671,14 @@ int main(int argc, char** argv) {
             case pn03::GameLanguage::Spanish:           return "Espanol (/id/spa)";
             case pn03::GameLanguage::Italian:           return "Italiano (/id/ita)";
             case pn03::GameLanguage::SimplifiedChinese: return "Simplified Chinese (zh_CN)";
+            case pn03::GameLanguage::TraditionalChinese: return "Traditional Chinese (zh_TW)";
             case pn03::GameLanguage::English:
             default:                                    return "English (US Default)";
         }
     };
 
     std::cout << "================================================================\n";
-    std::cout << " P.N.03 (GPNE08) Windows Native Recompiled Port & Launcher v2.4\n";
+    std::cout << " P.N.03 (GPNE08) Windows Native Recompiled Port & Launcher v2.5\n";
     std::cout << "================================================================\n";
     std::cout << "  * Config File       : " << config_path << "\n";
     std::cout << "  * Runtime Mode      : " << cfg.runtime_mode << (self_test ? " (self-test)" : "") << "\n";
@@ -686,7 +744,8 @@ int main(int argc, char** argv) {
                   << " entries), static recomp dispatch OK" << std::endl;
     }
 
-    const bool pace_live_frames = cfg.limit_fps_60 && !no_gui && !self_test && !no_limit && dump_frame_path.empty();
+    // BUG-01 fix: keep 59.94Hz / 29.97Hz frame pacing active under --no-gui unless --no-limit is passed
+    const bool pace_live_frames = cfg.limit_fps_60 && !self_test && !no_limit && dump_frame_path.empty();
     app.run_frames(max_frames, nullptr, auto_start, dump_frame_path, trace, trace_from, pace_live_frames);
     PN03_LOGF(pn03::LogLevel::Info, "BOOT", "Exiting normally after %u frames (gx_batches=%zu)",
               app.gx_renderer().state().frame_count, pn03::global_gx_3d_interface().draw_batches().size());

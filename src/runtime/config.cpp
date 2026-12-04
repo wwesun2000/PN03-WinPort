@@ -1,10 +1,14 @@
+#include <cstdio>
 #include "pn03_config.hpp"
 #include "pn03_runtime.hpp"
 #include "pn03_symbols.hpp"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <locale>
+#include <mutex>
 #include <sstream>
 #include <regex>
 #include <thread>
@@ -16,6 +20,8 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <immintrin.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace pn03 {
@@ -30,21 +36,31 @@ static std::string extract_json_str(const std::string& content, const std::strin
 }
 
 static int extract_json_int(const std::string& content, const std::string& key, int def_val) {
-    std::regex re("\"" + key + "\"\\s*:\\s*(-?[0-9]+)");
+    std::regex re("\"" + key + "\"\\s*:\\s*(-?[0-9]+)\\s*[,}]");
     std::smatch m;
     if (std::regex_search(content, m, re)) {
-        return std::stoi(m[1].str());
+        const auto value = m[1].str();
+        int parsed = 0;
+        if (std::from_chars(value.data(), value.data() + value.size(), parsed).ec == std::errc{}) return parsed;
     }
     return def_val;
 }
 
 static float extract_json_float(const std::string& content, const std::string& key, float def_val) {
-    std::regex re("\"" + key + "\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?)");
+    std::regex re("\"" + key + "\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\\s*[,}]");
     std::smatch m;
     if (std::regex_search(content, m, re)) {
-        return std::stof(m[1].str());
+        const auto value = m[1].str();
+        float parsed = 0.0f;
+        if (std::from_chars(value.data(), value.data() + value.size(), parsed).ec == std::errc{}) return parsed;
     }
     return def_val;
+}
+
+static uint32_t extract_positive_int(const std::string& content, const char* key, uint32_t fallback,
+                                     uint32_t max_value = INT32_MAX) {
+    const int parsed = extract_json_int(content, key, 0);
+    return parsed > 0 && static_cast<uint32_t>(parsed) <= max_value ? static_cast<uint32_t>(parsed) : fallback;
 }
 
 static std::string normalize_json_path(const std::string& p) {
@@ -78,7 +94,8 @@ std::string RuntimeConfig::resolve_config_path(const std::string& explicit_or_de
     fs::path exe_dir;
 #ifdef _WIN32
     wchar_t exe_buf[MAX_PATH] = {0};
-    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+    const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    if (exe_len > 0 && exe_len < MAX_PATH) {
         exe_dir = fs::path(exe_buf).parent_path();
         existing_candidates.push_back(exe_dir / "config" / "pn03_settings.json");
         if (exe_dir.has_parent_path()) {
@@ -109,13 +126,24 @@ std::string RuntimeConfig::resolve_config_path(const std::string& explicit_or_de
 
 bool RuntimeConfig::save_to_json(const std::string& path) const {
     namespace fs = std::filesystem;
+    static std::mutex save_mutex;
+    std::lock_guard lock(save_mutex);
     std::error_code ec;
     fs::path p(path);
     if (p.has_parent_path()) {
         fs::create_directories(p.parent_path(), ec);
+        if (ec) return false;
     }
-    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    fs::path temp = p;
+#ifdef _WIN32
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto pid = getpid();
+#endif
+    temp += "." + std::to_string(pid) + ".tmp";
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return false;
+    out.imbue(std::locale::classic());
     out << "{\n"
         << "  \"runtime_mode\": \"" << runtime_mode << "\",\n"
         << "  \"iso_path\": \"" << normalize_json_path(iso_path) << "\",\n"
@@ -156,6 +184,25 @@ bool RuntimeConfig::save_to_json(const std::string& path) const {
         << "  \"bind_gc_z\": " << bind_gc_z << ",\n"
         << "  \"bind_gc_start\": " << bind_gc_start << ",\n"
         << "  \"bind_guide_target\": " << bind_guide_target << ",\n"
+        << "  \"kb_move_up\": " << kb_move_up << ",\n"
+        << "  \"kb_move_down\": " << kb_move_down << ",\n"
+        << "  \"kb_move_left\": " << kb_move_left << ",\n"
+        << "  \"kb_move_right\": " << kb_move_right << ",\n"
+        << "  \"kb_cam_up\": " << kb_cam_up << ",\n"
+        << "  \"kb_cam_down\": " << kb_cam_down << ",\n"
+        << "  \"kb_cam_left\": " << kb_cam_left << ",\n"
+        << "  \"kb_cam_right\": " << kb_cam_right << ",\n"
+        << "  \"kb_btn_a\": " << kb_btn_a << ",\n"
+        << "  \"kb_btn_b\": " << kb_btn_b << ",\n"
+        << "  \"kb_btn_x\": " << kb_btn_x << ",\n"
+        << "  \"kb_btn_y\": " << kb_btn_y << ",\n"
+        << "  \"kb_btn_l\": " << kb_btn_l << ",\n"
+        << "  \"kb_btn_r\": " << kb_btn_r << ",\n"
+        << "  \"kb_btn_z\": " << kb_btn_z << ",\n"
+        << "  \"kb_btn_start\": " << kb_btn_start << ",\n"
+        << "  \"enable_mouse_controls\": " << (enable_mouse_controls ? "true" : "false") << ",\n"
+        << "  \"mouse_sensitivity\": " << mouse_sensitivity << ",\n"
+        << "  \"mouse_invert_y\": " << (mouse_invert_y ? "true" : "false") << ",\n"
         << "  \"load_tools_rel_debug\": " << (load_tools_rel_debug ? "true" : "false") << ",\n"
         << "  \"skip_launcher_gui\": " << (skip_launcher_gui ? "true" : "false") << ",\n"
         << "  \"cheat_god_mode\": " << (cheat_god_mode ? "true" : "false") << ",\n"
@@ -168,7 +215,13 @@ bool RuntimeConfig::save_to_json(const std::string& path) const {
         << "  \"log_max_total_mb\": " << log_max_total_mb << ",\n"
         << "  \"log_max_files\": " << log_max_files << "\n"
         << "}\n";
-    return true;
+    out.close();
+    if (out) {
+        fs::rename(temp, p, ec);
+        if (!ec) return true;
+    }
+    fs::remove(temp, ec);
+    return false;
 }
 
 RuntimeConfig RuntimeConfig::load_from_json(const std::string& path) {
@@ -184,13 +237,13 @@ RuntimeConfig RuntimeConfig::load_from_json(const std::string& path) {
     cfg.locale_overlay_path    = extract_json_str(s, "locale_overlay_path", cfg.locale_overlay_path);
     cfg.save_dir               = extract_json_str(s, "save_dir", cfg.save_dir);
     cfg.backend                = static_cast<GraphicsBackend>(extract_json_int(s, "backend", static_cast<int>(cfg.backend)));
-    cfg.render_width           = static_cast<uint32_t>(extract_json_int(s, "render_width", static_cast<int>(cfg.render_width)));
-    cfg.render_height          = static_cast<uint32_t>(extract_json_int(s, "render_height", static_cast<int>(cfg.render_height)));
-    cfg.internal_scale_factor  = static_cast<uint32_t>(extract_json_int(s, "internal_scale_factor", static_cast<int>(cfg.internal_scale_factor)));
+    cfg.render_width           = extract_positive_int(s, "render_width", cfg.render_width, 16384u);
+    cfg.render_height          = extract_positive_int(s, "render_height", cfg.render_height, 16384u);
+    cfg.internal_scale_factor  = extract_positive_int(s, "internal_scale_factor", cfg.internal_scale_factor, 6u);
     cfg.window_mode            = static_cast<WindowMode>(extract_json_int(s, "window_mode", static_cast<int>(cfg.window_mode)));
     cfg.msaa_mode              = static_cast<AntiAliasingMode>(extract_json_int(s, "msaa_mode", static_cast<int>(cfg.msaa_mode)));
     cfg.enable_fxaa            = extract_json_bool(s, "enable_fxaa", cfg.enable_fxaa);
-    cfg.anisotropic_filtering  = static_cast<uint32_t>(extract_json_int(s, "anisotropic_filtering", static_cast<int>(cfg.anisotropic_filtering)));
+    cfg.anisotropic_filtering  = extract_positive_int(s, "anisotropic_filtering", cfg.anisotropic_filtering, 16u);
     cfg.aspect_ratio           = static_cast<AspectRatioMode>(extract_json_int(s, "aspect_ratio", static_cast<int>(cfg.aspect_ratio)));
     cfg.remove_cinesco_bars    = extract_json_bool(s, "remove_cinesco_bars", cfg.remove_cinesco_bars);
     cfg.disable_copy_deflicker = extract_json_bool(s, "disable_copy_deflicker", cfg.disable_copy_deflicker);
@@ -218,6 +271,25 @@ RuntimeConfig RuntimeConfig::load_from_json(const std::string& path) {
     cfg.bind_gc_z              = extract_json_int(s, "bind_gc_z", cfg.bind_gc_z);
     cfg.bind_gc_start          = extract_json_int(s, "bind_gc_start", cfg.bind_gc_start);
     cfg.bind_guide_target      = extract_json_int(s, "bind_guide_target", cfg.bind_guide_target);
+    cfg.kb_move_up             = extract_json_int(s, "kb_move_up", cfg.kb_move_up);
+    cfg.kb_move_down           = extract_json_int(s, "kb_move_down", cfg.kb_move_down);
+    cfg.kb_move_left           = extract_json_int(s, "kb_move_left", cfg.kb_move_left);
+    cfg.kb_move_right          = extract_json_int(s, "kb_move_right", cfg.kb_move_right);
+    cfg.kb_cam_up              = extract_json_int(s, "kb_cam_up", cfg.kb_cam_up);
+    cfg.kb_cam_down            = extract_json_int(s, "kb_cam_down", cfg.kb_cam_down);
+    cfg.kb_cam_left            = extract_json_int(s, "kb_cam_left", cfg.kb_cam_left);
+    cfg.kb_cam_right           = extract_json_int(s, "kb_cam_right", cfg.kb_cam_right);
+    cfg.kb_btn_a               = extract_json_int(s, "kb_btn_a", cfg.kb_btn_a);
+    cfg.kb_btn_b               = extract_json_int(s, "kb_btn_b", cfg.kb_btn_b);
+    cfg.kb_btn_x               = extract_json_int(s, "kb_btn_x", cfg.kb_btn_x);
+    cfg.kb_btn_y               = extract_json_int(s, "kb_btn_y", cfg.kb_btn_y);
+    cfg.kb_btn_l               = extract_json_int(s, "kb_btn_l", cfg.kb_btn_l);
+    cfg.kb_btn_r               = extract_json_int(s, "kb_btn_r", cfg.kb_btn_r);
+    cfg.kb_btn_z               = extract_json_int(s, "kb_btn_z", cfg.kb_btn_z);
+    cfg.kb_btn_start           = extract_json_int(s, "kb_btn_start", cfg.kb_btn_start);
+    cfg.enable_mouse_controls  = extract_json_bool(s, "enable_mouse_controls", cfg.enable_mouse_controls);
+    cfg.mouse_sensitivity      = (std::max)(0.25f, (std::min)(3.00f, extract_json_float(s, "mouse_sensitivity", cfg.mouse_sensitivity)));
+    cfg.mouse_invert_y         = extract_json_bool(s, "mouse_invert_y", cfg.mouse_invert_y);
     cfg.load_tools_rel_debug   = extract_json_bool(s, "load_tools_rel_debug", cfg.load_tools_rel_debug);
     cfg.skip_launcher_gui      = extract_json_bool(s, "skip_launcher_gui", cfg.skip_launcher_gui);
     cfg.cheat_god_mode         = extract_json_bool(s, "cheat_god_mode", cfg.cheat_god_mode);
@@ -226,9 +298,9 @@ RuntimeConfig RuntimeConfig::load_from_json(const std::string& path) {
     cfg.cheat_unlock_all_suits = extract_json_bool(s, "cheat_unlock_all_suits", cfg.cheat_unlock_all_suits);
     cfg.log_dir                = extract_json_str(s, "log_dir", cfg.log_dir);
     cfg.log_level              = extract_json_str(s, "log_level", cfg.log_level);
-    cfg.log_max_file_mb        = static_cast<uint32_t>(extract_json_int(s, "log_max_file_mb", static_cast<int>(cfg.log_max_file_mb)));
-    cfg.log_max_total_mb       = static_cast<uint32_t>(extract_json_int(s, "log_max_total_mb", static_cast<int>(cfg.log_max_total_mb)));
-    cfg.log_max_files          = static_cast<uint32_t>(extract_json_int(s, "log_max_files", static_cast<int>(cfg.log_max_files)));
+    cfg.log_max_file_mb        = extract_positive_int(s, "log_max_file_mb", cfg.log_max_file_mb);
+    cfg.log_max_total_mb       = extract_positive_int(s, "log_max_total_mb", cfg.log_max_total_mb);
+    cfg.log_max_files          = extract_positive_int(s, "log_max_files", cfg.log_max_files);
     return cfg;
 }
 
@@ -437,7 +509,9 @@ void apply_runtime_cheats(const RuntimeConfig& cfg, Memory& mem) {
             }
         }
     }
-    if (cfg.cheat_infinite_energy) {
+    constexpr uint32_t kSuitTblBase = 26776u; // Global + 0x6898 (Suit[0..10], 16B each)
+    const bool game_suit_tbl_ready = (mem.read_u8(pG + kSuitTblBase + 2u) > 0u || mem.read_u8(pG + kSuitTblBase) != 0u);
+    if (cfg.cheat_infinite_energy && game_suit_tbl_ready) {
         // Capcom native unlimited suit energy flag checked in PlGaugeCheck (0x800AE550) & PlGaugeDown (0x800AE58C)
         const uint32_t flags304 = mem.read_u32(pG + 304u);
         mem.write_u32(pG + 304u, flags304 | 0x00002000u);
@@ -456,9 +530,8 @@ void apply_runtime_cheats(const RuntimeConfig& cfg, Memory& mem) {
         }
     }
     if (cfg.cheat_unlock_all_suits) {
-        constexpr uint32_t kSuitTblBase = 26776u; // Global + 0x6898 (Suit[0..10], 16B each)
         // Gate on initialized suit table so boot/title-screen work isn't disturbed pre-game.
-        if (mem.read_u8(pG + kSuitTblBase + 2u) > 0u || mem.read_u8(pG + kSuitTblBase) != 0u) {
+        if (game_suit_tbl_ready) {
             const uint32_t gflags = mem.read_u32(pG + 4u);
             mem.write_u32(pG + 4u, gflags | 0x60000000u); // Unlock Black (#9), Papillon (#10), max upgrade caps
             for (uint32_t i = 0; i < 11u; ++i) {
@@ -469,6 +542,75 @@ void apply_runtime_cheats(const RuntimeConfig& cfg, Memory& mem) {
                 if (mem.read_u8(s_va + 5u) < 2u) mem.write_u8(s_va + 5u, 2u); // Automatic Lv2
                 if (mem.read_u8(s_va + 6u) < 6u) mem.write_u8(s_va + 6u, 6u); // Energy Drive Lv6
             }
+        }
+    }
+}
+
+
+void RuntimeConfig::reset_keyboard_defaults() {
+    kb_move_up    = 0x57; // 'W'
+    kb_move_down  = 0x53; // 'S'
+    kb_move_left  = 0x41; // 'A'
+    kb_move_right = 0x44; // 'D'
+    kb_cam_up     = 0x49; // 'I'
+    kb_cam_down   = 0x4B; // 'K'
+    kb_cam_left   = 0x4A; // 'J'
+    kb_cam_right  = 0x4C; // 'L'
+    kb_btn_a      = 0x5A; // 'Z'
+    kb_btn_b      = 0x58; // 'X'
+    kb_btn_x      = 0x43; // 'C'
+    kb_btn_y      = 0x56; // 'V'
+    kb_btn_l      = 0x51; // 'Q'
+    kb_btn_r      = 0x45; // 'E'
+    kb_btn_z      = 0x09; // VK_TAB
+    kb_btn_start  = 0x0D; // VK_RETURN
+}
+
+std::string RuntimeConfig::vk_code_label(int vk) {
+    if (vk >= 'A' && vk <= 'Z') return std::string(1, static_cast<char>(vk));
+    if (vk >= '0' && vk <= '9') return std::string(1, static_cast<char>(vk));
+    if (vk >= 0x70 && vk <= 0x7B) return "F" + std::to_string(vk - 0x70 + 1);
+    if (vk >= 0x60 && vk <= 0x69) return "Num" + std::to_string(vk - 0x60);
+    switch (vk) {
+        case 0x08: return "Back";
+        case 0x09: return "Tab";
+        case 0x0D: return "Enter";
+        case 0x10: return "Shift";
+        case 0x11: return "Ctrl";
+        case 0x12: return "Alt";
+        case 0x1B: return "Esc";
+        case 0x20: return "Space";
+        case 0x21: return "PgUp";
+        case 0x22: return "PgDn";
+        case 0x23: return "End";
+        case 0x24: return "Home";
+        case 0x25: return "Left";
+        case 0x26: return "Up";
+        case 0x27: return "Right";
+        case 0x28: return "Down";
+        case 0x2D: return "Ins";
+        case 0x2E: return "Del";
+        case 0xA0: return "LShift";
+        case 0xA1: return "RShift";
+        case 0xA2: return "LCtrl";
+        case 0xA3: return "RCtrl";
+        case 0xA4: return "LAlt";
+        case 0xA5: return "RAlt";
+        case 0xBA: return ";";
+        case 0xBB: return "=";
+        case 0xBC: return ",";
+        case 0xBD: return "-";
+        case 0xBE: return ".";
+        case 0xBF: return "/";
+        case 0xC0: return "`";
+        case 0xDB: return "[";
+        case 0xDC: return "\\";
+        case 0xDD: return "]";
+        case 0xDE: return "'";
+        default: {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "VK_%02X", vk & 0xFF);
+            return std::string(buf);
         }
     }
 }

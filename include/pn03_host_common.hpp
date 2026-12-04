@@ -55,6 +55,64 @@ struct HostViewportRect {
 constexpr size_t kHostMaxDynamicVertices = 524288u;
 constexpr size_t kHostMaxDynamicIndices  = 1572864u;
 
+struct HostScissorRect {
+    int32_t left, top, right, bottom;
+};
+
+inline HostScissorRect compute_batch_scissor(
+    const GXDrawBatch& batch, const uint16_t* src, float src_w, float src_h,
+    const HostViewportRect& bounds, uint32_t efb_w, uint32_t efb_h, AspectRatioMode aspect
+) noexcept {
+    const int64_t x = static_cast<int64_t>(batch.scissor[0]) - src[0];
+    const int64_t y = static_cast<int64_t>(batch.scissor[1]) - src[1];
+    const float sx = bounds.width / src_w;
+    const float sy = bounds.height / src_h;
+    const auto clip = [](float v, uint32_t limit) {
+        return static_cast<int32_t>(std::clamp(v, 0.0f, static_cast<float>(limit)));
+    };
+    HostScissorRect rect{
+        clip(bounds.x + static_cast<float>(x) * sx, efb_w),
+        clip(bounds.y + static_cast<float>(y) * sy, efb_h),
+        clip(bounds.x + static_cast<float>(x + batch.scissor[2]) * sx + 0.5f, efb_w),
+        clip(bounds.y + static_cast<float>(y + batch.scissor[3]) * sy + 0.5f, efb_h),
+    };
+    // Target indicators can extend beyond the centered 4:3 region in widescreen.
+    if (rect.right > rect.left && aspect != AspectRatioMode::Original_4_3 && batch.proj_type == 1u &&
+        x <= 0 && x + batch.scissor[2] >= static_cast<int64_t>(src_w * 0.90f)) {
+        rect.left = 0;
+        rect.right = static_cast<int32_t>(efb_w);
+    }
+    return rect;
+}
+
+inline bool host_batch_indices_fit(
+    const GXDrawBatch& batch, const std::vector<uint32_t>& indices, size_t index_count,
+    size_t vertex_count, size_t total_vertices
+) noexcept {
+    if (batch.index_offset > index_count || batch.index_count > index_count - batch.index_offset) return false;
+    if (vertex_count == total_vertices) return true;
+    const auto start = indices.begin() + batch.index_offset;
+    return std::all_of(start, start + batch.index_count, [vertex_count](uint32_t index) {
+        return index < vertex_count;
+    });
+}
+
+inline bool host_viewport_is_finite(const float (&viewport)[6]) noexcept {
+    return std::all_of(viewport, viewport + 6, [](float value) { return std::isfinite(value); });
+}
+
+inline HostViewportRect fit_overlay_text_rect(
+    float x, float y, float scale, int bitmap_w, int bitmap_h, float src_x, float src_y, float src_w, float src_h
+) noexcept {
+    const float max_width = (std::max)(1.0f, src_w - 28.0f);
+    const float max_height = (std::max)(1.0f, src_h - 4.0f);
+    scale = (std::min)({scale, max_width / bitmap_w, max_height / bitmap_h});
+    const float w = bitmap_w * scale;
+    const float h = bitmap_h * scale;
+    return {std::clamp(x, src_x, src_x + (std::max)(0.0f, max_width - w)),
+            std::clamp(y, src_y, src_y + (std::max)(0.0f, max_height - h)), w, h};
+}
+
 inline float resolve_disp_gamma_value(uint32_t disp_copy_gamma) noexcept {
     return (disp_copy_gamma == 1u) ? 1.35f : ((disp_copy_gamma >= 2u) ? 1.65f : 1.0f);
 }
@@ -379,6 +437,7 @@ inline bool rasterize_utf8_text_rgba8(
     SetTextColor(hdc, RGB(255, 255, 255));
     RECT draw_rc{4, 4, bmp_w - 4, bmp_h - 4};
     DrawTextW(hdc, wstr.c_str(), -1, &draw_rc, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+    GdiFlush();
 
     out_rgba.assign(static_cast<size_t>(bmp_w) * bmp_h * 4u, 0u);
     const uint8_t* src = static_cast<const uint8_t*>(bits);
@@ -506,14 +565,13 @@ inline HWND create_pn03_win32_window(
     uint32_t& out_client_h
 ) {
     enable_host_dpi_awareness();
-    HICON hicon = load_bmp_as_app_icon("assets/ui/pn03_icon_32x32.bmp");
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(WNDCLASSEXW);
     wc.style         = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = wnd_proc;
     wc.hInstance     = GetModuleHandleW(nullptr);
-    wc.hIcon         = hicon;
-    wc.hIconSm       = hicon;
+    wc.hIcon         = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.hIconSm       = wc.hIcon;
     wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = class_name;
     RegisterClassExW(&wc);
@@ -563,6 +621,10 @@ inline HWND create_pn03_win32_window(
         return nullptr;
     }
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(user_data));
+    if (HICON icon = load_bmp_as_app_icon("assets/ui/pn03_icon_32x32.bmp")) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+    }
     if (!hidden_window) {
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
@@ -580,6 +642,13 @@ inline HWND create_pn03_win32_window(
         }
     }
     return hwnd;
+}
+
+inline void release_pn03_window_icon(HWND hwnd) noexcept {
+    const auto icon = reinterpret_cast<HICON>(SendMessageW(hwnd, WM_SETICON, ICON_SMALL, 0));
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, 0);
+    if (icon) DestroyIcon(icon);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
 }
 
 inline bool pump_win32_window_messages(HWND hwnd, bool& close_requested, std::string* out_stop_reason = nullptr) {

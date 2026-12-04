@@ -1,4 +1,5 @@
 #include "pn03_audio_ax.hpp"
+#include "pn03_gx_3d_interface.hpp"
 #include "pn03_runtime.hpp"
 
 #ifndef NOMINMAX
@@ -45,13 +46,15 @@ constexpr uint32_t kFnAXAuxInit           = 0x80151B64u;
 constexpr uint32_t kFnAXClInit            = 0x80152710u;
 constexpr uint32_t kFnAXSyncPBs           = 0x80153B20u;
 
-// Dolphin SDK AXOut AI callback range so we don't confuse AX internal DMA with THP DMA
-constexpr uint32_t kAXOutCodeStart        = 0x80152710u;
-constexpr uint32_t kAXOutCodeEnd          = 0x80152E50u;
+constexpr uint32_t kFnAXOutAiCallback     = 0x801528E4u;
+constexpr uint32_t kSymAXOutBuffer       = 0x80254180u;
+constexpr uint32_t kFnThpAudioCallback  = 0x800D704Cu;
+constexpr uint32_t kAXFrameSamples       = 160u;
+constexpr uint32_t kAxVpbStateOffset     = 326u;
 
 constexpr uint32_t kPGGlobalPtr           = 0x8026E754u;
 
-inline int16_t clamp_s16(int32_t v) {
+inline int16_t clamp_s16(int64_t v) {
     if (v > 32767) return 32767;
     if (v < -32768) return -32768;
     return static_cast<int16_t>(v);
@@ -66,6 +69,7 @@ inline bool is_valid_ram_vaddr(uint32_t va) {
 }
 
 RuntimeConfig g_ax_default_cfg{};
+thread_local int g_audio_callback_depth = 0;
 
 } // namespace
 
@@ -86,6 +90,29 @@ struct AudioAXInterface::XAudioImpl {
             buf.resize(kMaxFramesBuf * 2u, 0);
         }
     }
+
+    bool start_source_voice(uint32_t rate, bool muted) {
+        WAVEFORMATEX format{};
+        format.wFormatTag      = WAVE_FORMAT_PCM;
+        format.nChannels       = 2;
+        format.nSamplesPerSec  = rate;
+        format.wBitsPerSample  = 16;
+        format.nBlockAlign     = 4;
+        format.nAvgBytesPerSec = rate * format.nBlockAlign;
+
+        const HRESULT result = engine->CreateSourceVoice(
+            &source, &format, 0, XAUDIO2_DEFAULT_FREQ_RATIO, nullptr, nullptr, nullptr);
+        if (FAILED(result) || !source) return false;
+
+        if (FAILED(source->SetVolume(muted ? 0.0f : 1.0f)) || FAILED(source->Start(0))) {
+            source->DestroyVoice();
+            source = nullptr;
+            return false;
+        }
+        sample_rate = rate;
+        ring_cursor = 0;
+        return true;
+    }
 };
 
 AudioAXInterface& global_audio_ax_interface() {
@@ -104,8 +131,7 @@ void AudioAXInterface::set_config(const RuntimeConfig& cfg) {
     std::lock_guard<std::mutex> lock(mtx_);
     cfg_ = cfg;
     if (xaudio_ && xaudio_->source) {
-        const float vol = cfg_.audio_muted ? 0.0f : std::clamp(cfg_.audio_volume, 0.0f, 1.0f);
-        xaudio_->source->SetVolume(vol);
+        xaudio_->source->SetVolume(cfg_.audio_muted ? 0.0f : 1.0f);
     }
 }
 
@@ -116,6 +142,9 @@ void AudioAXInterface::reset_state() {
     ai_dma_addr_             = 0;
     ai_dma_len_              = 0;
     ai_dma_read_off_         = 0;
+    ai_next_dma_addr_        = 0;
+    ai_next_dma_len_         = 0;
+    ai_has_next_dma_         = false;
     ai_dma_callback_         = 0;
     ai_stream_callback_      = 0;
     dsp_sample_rate_         = kDefaultSampleRate;
@@ -139,20 +168,57 @@ void AudioAXInterface::reset_state() {
     ax_max_dsp_cycles_       = 0;
     ax_sample_accum_         = 0;
     ax_callback_invocations_ = 0;
+    ai_dma_callback_invocations_ = 0;
     total_mixed_frames_      = 0;
     last_active_voices_      = 0;
     dropped_xaudio_buffers_  = 0;
-    in_callback_             = false;
     std::fill(aram_.begin(), aram_.end(), 0);
     for (auto& hv : host_voices_) {
         hv = HostVoiceState{};
     }
 }
 
+void AudioAXInterface::stop_all_voices_and_streams(Memory& mem) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    host_voices_.fill(HostVoiceState{});
+    last_active_voices_ = 0u;
+    for (uint32_t voice = 0; voice < kMaxVoices; ++voice) {
+        mem.write_u16(kAxVpbBase + voice * kAxVpbStride + kAxVpbStateOffset, 0u);
+    }
+
+    // AX's host mixer and frame callback keep running independently of AI DMA.
+    // Keep AX's callback registered so the next movie can return DMA ownership.
+    dma_enabled_ = false;
+    ai_dma_addr_ = 0u;
+    ai_dma_len_ = 0u;
+    ai_dma_read_off_ = 0u;
+    ai_next_dma_addr_ = 0u;
+    ai_next_dma_len_ = 0u;
+    ai_has_next_dma_ = false;
+    ai_dma_callback_ = ax_initialized_ ? kFnAXOutAiCallback : 0u;
+    stream_play_state_ = 0u;
+    ax_sample_accum_ = 0u;
+    mem.write_u32(kSymAIDCallback, ai_dma_callback_);
+    mem.write_u32(kSymAIDActive, 0u);
+
+    if (xaudio_) {
+        // DestroyVoice waits for the processing thread and discards both the
+        // current buffer and the rest of the queue before ring storage is reused.
+        if (xaudio_->source) {
+            xaudio_->source->DestroyVoice();
+            xaudio_->source = nullptr;
+        }
+        xaudio_ready_ = xaudio_->start_source_voice(xaudio_->sample_rate, cfg_.audio_muted);
+    }
+}
+
 bool AudioAXInterface::initialize_audio_device() {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (xaudio_ready_ && xaudio_ && xaudio_->source) {
-        return true;
+    if (xaudio_) {
+        if (!xaudio_ready_) {
+            xaudio_ready_ = xaudio_->start_source_voice(xaudio_->sample_rate, cfg_.audio_muted);
+        }
+        return xaudio_ready_;
     }
 
     auto* impl = new XAudioImpl();
@@ -181,25 +247,8 @@ bool AudioAXInterface::initialize_audio_device() {
         return false;
     }
 
-    WAVEFORMATEX wfx{};
-    wfx.wFormatTag      = WAVE_FORMAT_PCM;
-    wfx.nChannels       = 2;
-    wfx.nSamplesPerSec  = dsp_sample_rate_ ? dsp_sample_rate_ : kDefaultSampleRate;
-    wfx.wBitsPerSample  = 16;
-    wfx.nBlockAlign     = 4;
-    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
-    wfx.cbSize          = 0;
-    impl->sample_rate   = wfx.nSamplesPerSec;
-
-    hr = impl->engine->CreateSourceVoice(
-        &impl->source,
-        &wfx,
-        0,
-        XAUDIO2_DEFAULT_FREQ_RATIO,
-        nullptr,
-        nullptr,
-        nullptr);
-    if (FAILED(hr) || !impl->source) {
+    const uint32_t rate = dsp_sample_rate_ ? dsp_sample_rate_ : kDefaultSampleRate;
+    if (!impl->start_source_voice(rate, cfg_.audio_muted)) {
         impl->mastering->DestroyVoice();
         impl->engine->Release();
         if (impl->com_inited) CoUninitialize();
@@ -207,10 +256,6 @@ bool AudioAXInterface::initialize_audio_device() {
         xaudio_ready_ = false;
         return false;
     }
-
-    const float vol = cfg_.audio_muted ? 0.0f : std::clamp(cfg_.audio_volume, 0.0f, 1.0f);
-    impl->source->SetVolume(vol);
-    impl->source->Start(0);
 
     xaudio_       = impl;
     xaudio_ready_ = true;
@@ -266,7 +311,7 @@ void AudioAXInterface::decode_dsp_adpcm_frame(
         if (nib >= 8) {
             nib -= 16;
         }
-        const int32_t raw    = (nib * static_cast<int32_t>(scale) * 2048) + (c1 * h1) + (c2 * h2) + 1024;
+        const int64_t raw    = (nib * static_cast<int64_t>(scale) * 2048) + (c1 * h1) + (c2 * h2) + 1024;
         const int16_t sample = clamp_s16(raw >> 11);
         out_pcm[i] = sample;
         h2 = h1;
@@ -304,16 +349,16 @@ void AudioAXInterface::submit_xaudio2_pcm(const int16_t* stereo_pcm, size_t num_
 
     const size_t clamped_frames = std::min(num_frames, XAudioImpl::kMaxFramesBuf);
     auto& slot = xaudio_->ring_buffers[xaudio_->ring_cursor];
-    xaudio_->ring_cursor = (xaudio_->ring_cursor + 1u) % XAudioImpl::kRingCount;
     std::memcpy(slot.data(), stereo_pcm, clamped_frames * 2u * sizeof(int16_t));
-
-    const float vol = cfg_.audio_muted ? 0.0f : std::clamp(cfg_.audio_volume, 0.0f, 1.0f);
-    xaudio_->source->SetVolume(vol);
 
     XAUDIO2_BUFFER xbuf{};
     xbuf.AudioBytes = static_cast<UINT32>(clamped_frames * 2u * sizeof(int16_t));
     xbuf.pAudioData = reinterpret_cast<const BYTE*>(slot.data());
-    xaudio_->source->SubmitSourceBuffer(&xbuf);
+    if (SUCCEEDED(xaudio_->source->SubmitSourceBuffer(&xbuf))) {
+        xaudio_->ring_cursor = (xaudio_->ring_cursor + 1u) % XAudioImpl::kRingCount;
+    } else {
+        ++dropped_xaudio_buffers_;
+    }
 }
 
 void AudioAXInterface::mix_voices_locked(
@@ -326,7 +371,7 @@ void AudioAXInterface::mix_voices_locked(
 
     for (uint32_t v = 0; v < kMaxVoices; ++v) {
         const uint32_t vp = kAxVpbBase + v * kAxVpbStride;
-        const uint16_t state = mem.read_u16(vp + 326u);
+        const uint16_t state = mem.read_u16(vp + kAxVpbStateOffset);
         HostVoiceState& hv = host_voices_[v];
 
         if (state != 1u) {
@@ -338,6 +383,7 @@ void AudioAXInterface::mix_voices_locked(
             continue;
         }
 
+        const uint16_t voice_type = mem.read_u16(vp + 328u); // 0 = normal, 1 = streaming
         const uint16_t loop_flag = mem.read_u16(vp + 422u);
         const uint16_t format    = mem.read_u16(vp + 424u);
         const uint32_t loop_addr = (static_cast<uint32_t>(mem.read_u16(vp + 426u)) << 16) | mem.read_u16(vp + 428u);
@@ -347,20 +393,21 @@ void AudioAXInterface::mix_voices_locked(
         auto align_adpcm_unit = [](uint32_t u) noexcept -> uint32_t {
             return ((u & 0xFu) < 2u) ? ((u & ~0xFu) + 2u) : u;
         };
-        const bool can_loop = (loop_flag != 0u) && (loop_addr < end_addr);
+        const uint32_t aram_unit_limit = (format == 0u) ? (aram_bytes * 2u) : ((format == 10u) ? (aram_bytes >> 1) : aram_bytes);
+        const bool can_loop = (loop_flag != 0u) && (loop_addr < aram_unit_limit);
 
         if (end_addr == 0u) {
             hv.active = false;
             continue;
         }
         bool wrapped_on_entry = false;
-        if (cur_addr >= end_addr) {
+        // Hardware DSP accelerator triggers end-of-buffer when cur REACHES end_addr, NOT whenever cur > end_addr
+        // (double-buffered ping-pong streams temporarily have cur in half B while end_addr still points to half A).
+        if (cur_addr == end_addr) {
             if (!can_loop) {
                 hv.active = false;
                 continue;
             }
-            // A looping stream voice (e.g. Capcom SND_STR 8-block ARAM ring) whose guest cursor already sits on /
-            // past end_addr must wrap to loop_addr like the real DSP does, never be silenced permanently.
             cur_addr         = (format == 0u) ? align_adpcm_unit(loop_addr) : loop_addr;
             wrapped_on_entry = true;
         }
@@ -384,11 +431,19 @@ void AudioAXInterface::mix_voices_locked(
                 const int16_t  l_yn2  = static_cast<int16_t>(mem.read_u16(vp + 496u));
                 if (l_pred != 0u || l_yn1 != 0 || l_yn2 != 0) {
                     hv.pred_scale  = static_cast<uint8_t>(l_pred & 0xFFu);
-                    hv.hist1       = l_yn1;
-                    hv.hist2       = l_yn2;
-                    hv.prev_sample = l_yn2;
-                    hv.cur_sample  = l_yn1;
+                    if (voice_type != 1u) {
+                        hv.hist1       = l_yn1;
+                        hv.hist2       = l_yn2;
+                        hv.prev_sample = l_yn2;
+                        hv.cur_sample  = l_yn1;
+                    }
+                } else if (voice_type != 1u) {
+                    hv.hist1       = 0;
+                    hv.hist2       = 0;
+                    hv.prev_sample = 0;
+                    hv.cur_sample  = 0;
                 }
+                hv.decoded_valid = false;
             }
         } else {
             // Allow double-buffered AXSetVoiceEndAddr updates without resetting decoder state
@@ -433,15 +488,24 @@ void AudioAXInterface::mix_voices_locked(
                 const int16_t  l_yn1  = static_cast<int16_t>(mem.read_u16(vp + 494u));
                 const int16_t  l_yn2  = static_cast<int16_t>(mem.read_u16(vp + 496u));
                 if (l_pred != 0u || l_yn1 != 0 || l_yn2 != 0) {
-                    hv.pred_scale = static_cast<uint8_t>(l_pred & 0xFFu);
-                    hv.hist1      = l_yn1;
-                    hv.hist2      = l_yn2;
+                    hv.pred_scale  = static_cast<uint8_t>(l_pred & 0xFFu);
+                    if (voice_type != 1u) {
+                        hv.hist1       = l_yn1;
+                        hv.hist2       = l_yn2;
+                        hv.prev_sample = l_yn2;
+                        hv.cur_sample  = l_yn1;
+                    }
+                } else if (voice_type != 1u) {
+                    hv.hist1       = 0;
+                    hv.hist2       = 0;
+                    hv.prev_sample = 0;
+                    hv.cur_sample  = 0;
                 }
                 hv.decoded_valid = false;
             }
         };
         auto decode_adpcm_unit = [&](uint32_t u) {
-            if ((u & 0xFu) == 2u || !hv.decoded_valid) {
+            if ((u & 0xFu) == 2u) {
                 const uint32_t hdr_byte_addr = (u & ~0xFu) >> 1;
                 if (hdr_byte_addr < aram_bytes) {
                     hv.pred_scale = aram_[hdr_byte_addr];
@@ -456,7 +520,7 @@ void AudioAXInterface::mix_voices_locked(
                 const uint8_t  b     = aram_[cur_byte_addr];
                 int32_t nib = (u & 1u) ? (b & 0x0Fu) : ((b >> 4) & 0x0Fu);
                 if (nib >= 8) nib -= 16;
-                const int32_t raw = (nib * static_cast<int32_t>(scale) * 2048)
+                const int64_t raw = (nib * static_cast<int64_t>(scale) * 2048)
                                   + static_cast<int32_t>(coefs[pred * 2u]) * hv.hist1
                                   + static_cast<int32_t>(coefs[pred * 2u + 1u]) * hv.hist2
                                   + 1024;
@@ -477,13 +541,12 @@ void AudioAXInterface::mix_voices_locked(
                 unit = align_adpcm_unit(unit);
                 hv.cur_addr_fp = (static_cast<uint64_t>(unit) << 16) | frac;
             }
+            const uint32_t prev_unit = unit;
 
-            bool just_looped = false;
-            if (unit >= end_addr) {
-                if (loop_flag && loop_addr < end_addr) {
-                    unit = (format == 0u) ? align_adpcm_unit(loop_addr) : loop_addr;
-                    hv.cur_addr_fp = (static_cast<uint64_t>(unit) << 16) | frac;
-                    just_looped = true;
+            if (unit == end_addr) {
+                if (can_loop) {
+                    wrap_to_loop(frac);
+                    unit = static_cast<uint32_t>(hv.cur_addr_fp >> 16);
                 } else {
                     hv.finished = true;
                     hv.active   = false;
@@ -493,17 +556,7 @@ void AudioAXInterface::mix_voices_locked(
 
             int16_t pcm_sample = 0;
             if (format == 0u) {
-                if (just_looped) {
-                    const uint16_t l_pred = mem.read_u16(vp + 492u);
-                    const int16_t  l_yn1  = static_cast<int16_t>(mem.read_u16(vp + 494u));
-                    const int16_t  l_yn2  = static_cast<int16_t>(mem.read_u16(vp + 496u));
-                    if (l_pred != 0u || l_yn1 != 0 || l_yn2 != 0) {
-                        hv.pred_scale = static_cast<uint8_t>(l_pred & 0xFFu);
-                        hv.hist1      = l_yn1;
-                        hv.hist2      = l_yn2;
-                    }
-                    decode_adpcm_unit(unit);
-                } else if (!hv.decoded_valid) {
+                if (!hv.decoded_valid) {
                     decode_adpcm_unit(unit);
                 } else if (unit != hv.last_decoded_unit) {
                     uint32_t u = hv.last_decoded_unit;
@@ -524,7 +577,7 @@ void AudioAXInterface::mix_voices_locked(
                 } else {
                     const int32_t p = hv.prev_sample;
                     const int32_t c = hv.cur_sample;
-                    pcm_sample = static_cast<int16_t>(p + (((c - p) * static_cast<int32_t>(frac)) >> 16));
+                    pcm_sample = static_cast<int16_t>(p + (((c - p) * static_cast<int64_t>(frac)) >> 16));
                 }
 
                 const uint64_t next_fp  = hv.cur_addr_fp + src_step_fp;
@@ -537,8 +590,8 @@ void AudioAXInterface::mix_voices_locked(
             } else if (format == 10u) {
                 // Big-endian PCM16 (addresses are ARAM 16-bit word offsets)
                 auto read_pcm16 = [&](uint32_t u) -> int16_t {
-                    const uint32_t byte_off = u << 1;
-                    if (byte_off + 1u < aram_bytes) {
+                    if (u < aram_bytes / 2u) {
+                        const uint32_t byte_off = u * 2u;
                         return static_cast<int16_t>((static_cast<uint16_t>(aram_[byte_off]) << 8) | aram_[byte_off + 1u]);
                     }
                     return 0;
@@ -549,7 +602,7 @@ void AudioAXInterface::mix_voices_locked(
                 } else {
                     const uint32_t next_u = (unit + 1u < end_addr) ? (unit + 1u) : ((loop_flag && loop_addr < end_addr) ? loop_addr : unit);
                     const int32_t s1 = read_pcm16(next_u);
-                    pcm_sample = static_cast<int16_t>(s0 + (((s1 - s0) * static_cast<int32_t>(frac)) >> 16));
+                    pcm_sample = static_cast<int16_t>(s0 + (((s1 - s0) * static_cast<int64_t>(frac)) >> 16));
                 }
                 hv.cur_addr_fp += src_step_fp;
             } else if (format == 25u) {
@@ -563,7 +616,7 @@ void AudioAXInterface::mix_voices_locked(
                 } else {
                     const uint32_t next_u = (unit + 1u < end_addr) ? (unit + 1u) : ((loop_flag && loop_addr < end_addr) ? loop_addr : unit);
                     const int32_t s1 = read_pcm8(next_u);
-                    pcm_sample = static_cast<int16_t>(s0 + (((s1 - s0) * static_cast<int32_t>(frac)) >> 16));
+                    pcm_sample = static_cast<int16_t>(s0 + (((s1 - s0) * static_cast<int64_t>(frac)) >> 16));
                 }
                 hv.cur_addr_fp += src_step_fp;
             } else {
@@ -573,9 +626,13 @@ void AudioAXInterface::mix_voices_locked(
             accum_lr[s * 2u + 0u] += static_cast<int32_t>(static_cast<float>(pcm_sample) * gain_l);
             accum_lr[s * 2u + 1u] += static_cast<int32_t>(static_cast<float>(pcm_sample) * gain_r);
 
-            // Wrap looping voices (or finish one-shots) the instant the cursor reaches end_addr so the cursor
-            // written back to guest (__AXVPB +434/+436) is never >= end_addr.
-            if (static_cast<uint32_t>(hv.cur_addr_fp >> 16) >= end_addr) {
+            // Hardware DSP accelerator crosses end_addr (handles ping-pong double-buffered streams where
+            // cur_addr temporarily exceeds a stale end_addr without falsely killing the BGM voice).
+            const uint32_t post_unit = static_cast<uint32_t>(hv.cur_addr_fp >> 16);
+            const bool crossed_end =
+                (static_cast<uint32_t>(end_addr - prev_unit) < static_cast<uint32_t>(post_unit - prev_unit)) ||
+                (post_unit == end_addr);
+            if (crossed_end) {
                 if (can_loop) {
                     wrap_to_loop(static_cast<uint32_t>(hv.cur_addr_fp & 0xFFFFu));
                 } else {
@@ -590,34 +647,33 @@ void AudioAXInterface::mix_voices_locked(
 
 void AudioAXInterface::mix_ai_dma_locked(
     const Memory& mem,
-    std::vector<int32_t>& accum_lr,
+    int32_t* accum_lr,
     size_t num_samples) {
-    if (!dma_enabled_ || ai_dma_len_ < 4u || !is_valid_ram_vaddr(ai_dma_addr_)) {
-        return;
-    }
-    const uint32_t buf_bytes = ai_dma_len_ & ~3u;
-    if (buf_bytes == 0u) {
-        return;
-    }
-    // Check if the DMA buffer contains actual audio data (e.g. from THP movie player or game PCM writer)
-    bool has_nonzero = false;
-    const uint32_t probe_bytes = std::min<uint32_t>(buf_bytes, 64u);
-    for (uint32_t p = 0; p < probe_bytes; p += 4u) {
-        if (mem.read_u32(ai_dma_addr_ + p) != 0u) {
-            has_nonzero = true;
-            break;
+    if (!dma_enabled_ || ai_dma_len_ == 0u) return;
+
+    const uint32_t bytes = static_cast<uint32_t>(num_samples * 4u);
+    // AX already contributes through the host voice mixer. Movie DMA is interleaved big-endian PCM.
+    const size_t ram_remaining = Memory::ram_bytes_remaining(ai_dma_addr_);
+    if (ai_dma_callback_ != kFnAXOutAiCallback && ai_dma_read_off_ < ram_remaining &&
+        bytes <= ram_remaining - ai_dma_read_off_) {
+        const uint32_t addr = ai_dma_addr_ + ai_dma_read_off_;
+        for (size_t s = 0; s < num_samples; ++s) {
+            accum_lr[s * 2u] += mem.read_s16(addr + static_cast<uint32_t>(s * 4u));
+            accum_lr[s * 2u + 1u] += mem.read_s16(addr + static_cast<uint32_t>(s * 4u + 2u));
         }
     }
-    for (size_t s = 0; s < num_samples; ++s) {
-        const uint32_t addr = ai_dma_addr_ + (ai_dma_read_off_ % buf_bytes);
-        if (has_nonzero) {
-            const int16_t l = static_cast<int16_t>(mem.read_u16(addr));
-            const int16_t r = static_cast<int16_t>(mem.read_u16(addr + 2u));
-            accum_lr[s * 2u + 0u] += l;
-            accum_lr[s * 2u + 1u] += r;
-        }
-        ai_dma_read_off_ += 4u;
+    ai_dma_read_off_ += bytes;
+}
+
+bool AudioAXInterface::complete_ai_dma_block_locked() {
+    if (!dma_enabled_ || ai_dma_len_ == 0u || ai_dma_read_off_ < ai_dma_len_) return false;
+    if (ai_has_next_dma_) {
+        ai_dma_addr_ = ai_next_dma_addr_;
+        ai_dma_len_ = ai_next_dma_len_;
+        ai_has_next_dma_ = false;
     }
+    ai_dma_read_off_ = 0u;
+    return true;
 }
 
 std::vector<int16_t> AudioAXInterface::mix_stereo_frame(const Memory& mem, size_t num_samples) {
@@ -631,7 +687,12 @@ std::vector<int16_t> AudioAXInterface::mix_stereo_frame(const Memory& mem, size_
         std::lock_guard<std::mutex> lock(mtx_);
         std::vector<int32_t> accum_lr(num_samples * 2u, 0);
         mix_voices_locked(mem, accum_lr, num_samples, active_voices);
-        mix_ai_dma_locked(mem, accum_lr, num_samples);
+        for (size_t offset = 0; offset < num_samples && dma_enabled_ && ai_dma_len_ != 0u;) {
+            const size_t n = std::min<size_t>(num_samples - offset, (ai_dma_len_ - ai_dma_read_off_) / 4u);
+            mix_ai_dma_locked(mem, accum_lr.data() + offset * 2u, n);
+            offset += n;
+            complete_ai_dma_block_locked();
+        }
         last_active_voices_ = active_voices;
 
         const float master = cfg_.audio_muted ? 0.0f : std::clamp(cfg_.audio_volume, 0.0f, 1.0f);
@@ -647,13 +708,13 @@ std::vector<int16_t> AudioAXInterface::mix_stereo_frame(const Memory& mem, size_
 }
 
 void AudioAXInterface::invoke_ppc_callback(uint32_t cb_vaddr, PPCContext& ctx, Memory& mem) {
-    static thread_local int tl_callback_depth = 0;
-    if (!is_valid_code_vaddr(cb_vaddr) || tl_callback_depth >= 8) {
+    if (!is_valid_code_vaddr(cb_vaddr) || g_audio_callback_depth >= 8) {
         return;
     }
-    ++tl_callback_depth;
-    const bool prev_in_callback = in_callback_;
-    in_callback_ = true;
+    struct CallbackDepth {
+        CallbackDepth() { ++g_audio_callback_depth; }
+        ~CallbackDepth() { --g_audio_callback_depth; }
+    } depth;
 
     const uint32_t saved_r0   = ctx.r[0];
     uint32_t       saved_vol[10]{};
@@ -664,6 +725,12 @@ void AudioAXInterface::invoke_ppc_callback(uint32_t cb_vaddr, PPCContext& ctx, M
     const uint32_t saved_ctr  = ctx.ctr;
     const uint32_t saved_xer  = ctx.xer;
     const uint32_t saved_cr   = ctx.pack_cr();
+    double saved_f[14];
+    float saved_ps0[14], saved_ps1[14];
+    std::memcpy(saved_f, ctx.f, sizeof(saved_f));
+    std::memcpy(saved_ps0, ctx.ps0, sizeof(saved_ps0));
+    std::memcpy(saved_ps1, ctx.ps1, sizeof(saved_ps1));
+    const uint32_t saved_fpscr = ctx.fpscr;
 
     ctx.lr = 0u;
     ctx.call_indirect(cb_vaddr, mem);
@@ -676,107 +743,99 @@ void AudioAXInterface::invoke_ppc_callback(uint32_t cb_vaddr, PPCContext& ctx, M
     ctx.ctr  = saved_ctr;
     ctx.xer  = saved_xer;
     ctx.unpack_cr(0xFFu, saved_cr);
-    in_callback_ = prev_in_callback;
-    --tl_callback_depth;
+    std::memcpy(ctx.f, saved_f, sizeof(saved_f));
+    std::memcpy(ctx.ps0, saved_ps0, sizeof(saved_ps0));
+    std::memcpy(ctx.ps1, saved_ps1, sizeof(saved_ps1));
+    ctx.fpscr = saved_fpscr;
+}
+
+void AudioAXInterface::invoke_ai_dma_callback(uint32_t callback, PPCContext& ctx, Memory& mem) {
+    if (callback == kFnThpAudioCallback) {
+        pump_thp_audio_decode_if_ready(ctx, mem);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        ++ai_dma_callback_invocations_;
+    }
+    invoke_ppc_callback(callback, ctx, mem);
 }
 
 void AudioAXInterface::step_audio_frame(PPCContext& ctx, Memory& mem, size_t num_samples) {
-    uint32_t cb_to_call  = 0;
-    uint32_t ax_ticks    = 0;
-    uint32_t dma_cb      = 0;
-
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        // Pull callback pointers if recompiled code wrote them directly to SDA1 globals
-        const uint32_t mem_ax_cb = mem.read_u32(kSymAXUserFrameCb);
-        if (is_valid_code_vaddr(mem_ax_cb)) {
-            ax_user_callback_ = mem_ax_cb;
-        }
-        const uint32_t mem_aid_cb = mem.read_u32(kSymAIDCallback);
-        if (is_valid_code_vaddr(mem_aid_cb)) {
-            ai_dma_callback_ = mem_aid_cb;
-        }
-
-        if (ax_initialized_ && is_valid_code_vaddr(ax_user_callback_)) {
-            cb_to_call = ax_user_callback_;
-            ax_sample_accum_ += static_cast<uint32_t>(num_samples);
-            ax_ticks = ax_sample_accum_ / 160u;
-            ax_sample_accum_ %= 160u;
-        }
-
-        if (dma_enabled_ && is_valid_code_vaddr(ai_dma_callback_)) {
-            const bool is_ax_internal = (ai_dma_callback_ >= kAXOutCodeStart && ai_dma_callback_ < kAXOutCodeEnd);
-            if (!is_ax_internal && ai_dma_len_ >= 4u && ai_dma_read_off_ >= ai_dma_len_) {
-                ai_dma_read_off_ %= ai_dma_len_;
-                dma_cb = ai_dma_callback_;
-            }
-        }
-    }
-
-    // Authentic AX cadence: every 5ms DSP subframe (160 samples @ 32kHz) the guest AX callback (Snd_main) runs, the
-    // HLE DVD / ARQ completion callbacks it queued are delivered, and the voice cursors advance by exactly one
-    // subframe before the next tick. Running all ticks back-to-back with frozen cursors / undelivered DVD+ARAM
-    // completions starves Capcom's SND_STR ring-buffer refill (dvd_read_req_cnt >= 6 -> BGM stream error -> silence).
     std::vector<int16_t> pcm_out;
     pcm_out.reserve(num_samples * 2u);
     size_t remaining = num_samples;
+    flush_pending_hle_callbacks(ctx, mem);
 
-    auto mix_chunk_and_sync = [&](size_t n) {
-        if (n == 0u) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(mtx_);
-        std::vector<int32_t> accum_lr(n * 2u, 0);
-        size_t active_voices = 0;
-        mix_voices_locked(mem, accum_lr, n, active_voices);
-        mix_ai_dma_locked(mem, accum_lr, n);
-        last_active_voices_ = active_voices;
-        const float master = cfg_.audio_muted ? 0.0f : std::clamp(cfg_.audio_volume, 0.0f, 1.0f);
-        for (size_t i = 0; i < accum_lr.size(); ++i) {
-            pcm_out.push_back(clamp_s16(static_cast<int32_t>(static_cast<float>(accum_lr[i]) * master)));
-        }
-        total_mixed_frames_ += n;
+    while (remaining > 0u) {
+        uint32_t dma_cb = 0u;
+        uint32_t ax_cb = 0u;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            ai_dma_callback_ = mem.read_u32(kSymAIDCallback);
+            ax_user_callback_ = mem.read_u32(kSymAXUserFrameCb);
+            size_t n = std::min<size_t>(remaining, kAXFrameSamples - ax_sample_accum_);
+            if (dma_enabled_ && ai_dma_len_ != 0u) {
+                n = std::min<size_t>(n, (ai_dma_len_ - ai_dma_read_off_) / 4u);
+            }
+            std::vector<int32_t> accum_lr(n * 2u, 0);
+            size_t active_voices = 0;
+            mix_voices_locked(mem, accum_lr, n, active_voices);
+            mix_ai_dma_locked(mem, accum_lr.data(), n);
+            last_active_voices_ = active_voices;
+            const float master = cfg_.audio_muted ? 0.0f : std::clamp(cfg_.audio_volume, 0.0f, 1.0f);
+            for (size_t i = 0; i < accum_lr.size(); ++i) {
+                pcm_out.push_back(clamp_s16(static_cast<int32_t>(static_cast<float>(accum_lr[i]) * master)));
+            }
+            total_mixed_frames_ += n;
 
-        // Push updated host cursor state / voice-end status back to guest __AXVPB RAM so Snd detects finished
-        // SFX/streams and the SND_STR ring-buffer play cursor.
-        for (uint32_t v = 0; v < kMaxVoices; ++v) {
-            const uint32_t vp = kAxVpbBase + v * kAxVpbStride;
-            HostVoiceState& hv = host_voices_[v];
-            if (hv.finished && mem.read_u16(vp + 326u) == 1u) {
-                mem.write_u16(vp + 326u, 0u);
-            } else if (hv.active) {
-                const uint32_t cur = static_cast<uint32_t>(hv.cur_addr_fp >> 16);
-                hv.last_guest_cur_addr = cur;
-                mem.write_u16(vp + 434u, static_cast<uint16_t>((cur >> 16) & 0xFFFFu));
-                mem.write_u16(vp + 436u, static_cast<uint16_t>(cur & 0xFFFFu));
-                mem.write_u16(vp + 472u, static_cast<uint16_t>(hv.pred_scale));
-                mem.write_u16(vp + 474u, static_cast<uint16_t>(hv.hist1));
-                mem.write_u16(vp + 476u, static_cast<uint16_t>(hv.hist2));
+            // Push updated host cursor state / voice-end status back to guest __AXVPB RAM so Snd detects finished
+            // SFX/streams and the SND_STR ring-buffer play cursor.
+            for (uint32_t v = 0; v < kMaxVoices; ++v) {
+                const uint32_t vp = kAxVpbBase + v * kAxVpbStride;
+                HostVoiceState& hv = host_voices_[v];
+                if (hv.finished && mem.read_u16(vp + kAxVpbStateOffset) == 1u) {
+                    mem.write_u16(vp + kAxVpbStateOffset, 0u);
+                } else if (hv.active) {
+                    const uint32_t cur = static_cast<uint32_t>(hv.cur_addr_fp >> 16);
+                    hv.last_guest_cur_addr = cur;
+                    mem.write_u16(vp + 434u, static_cast<uint16_t>((cur >> 16) & 0xFFFFu));
+                    mem.write_u16(vp + 436u, static_cast<uint16_t>(cur & 0xFFFFu));
+                    mem.write_u16(vp + 472u, static_cast<uint16_t>(hv.pred_scale));
+                    mem.write_u16(vp + 474u, static_cast<uint16_t>(hv.hist1));
+                    mem.write_u16(vp + 476u, static_cast<uint16_t>(hv.hist2));
+                }
+            }
+            remaining -= n;
+            if (complete_ai_dma_block_locked() && ai_dma_callback_ != kFnAXOutAiCallback &&
+                is_valid_code_vaddr(ai_dma_callback_)) {
+                dma_cb = ai_dma_callback_;
+            }
+            ax_sample_accum_ += static_cast<uint32_t>(n);
+            if (ax_sample_accum_ == kAXFrameSamples) {
+                ax_sample_accum_ = 0u;
+                if (ax_initialized_ && is_valid_code_vaddr(ax_user_callback_)) {
+                    ax_cb = ax_user_callback_;
+                    const uint32_t next_frame = (mem.read_u32(kSymAXOutFrame) + 1u) & 1u;
+                    mem.write_u32(kSymAXOutFrame, next_frame);
+                    mem.write_u32(kSymAXOutDspReady, 1u);
+                    mem.write_u32(kSymAXDSPDoneFlag, 1u);
+                }
             }
         }
-    };
-
-    for (uint32_t t = 0; t < ax_ticks; ++t) {
-        const uint32_t next_frame = (mem.read_u32(kSymAXOutFrame) + 1u) & 1u;
-        mem.write_u32(kSymAXOutFrame, next_frame);
-        mem.write_u32(kSymAXOutDspReady, 1u);
-        mem.write_u32(kSymAXDSPDoneFlag, 1u);
-        ++ax_callback_invocations_;
-        invoke_ppc_callback(cb_to_call, ctx, mem);
-        // Deliver DVDReadAsyncPrio / ARQPostRequest completions (cb_dvd_read_end / cb_aram_dma_end) queued by Snd_str
-        // inside this subframe so the next tick sees dvd_busy / aram_busy cleared (flush drains chained callbacks).
-        flush_pending_hle_callbacks(ctx, mem);
-
-        const size_t n = std::min<size_t>(160u, remaining);
-        mix_chunk_and_sync(n);
-        remaining -= n;
+        // Guest callbacks can call AIInitDMA and AX APIs. Dispatch them after releasing the mixer lock.
+        if (dma_cb != 0u) {
+            invoke_ai_dma_callback(dma_cb, ctx, mem);
+            flush_pending_hle_callbacks(ctx, mem);
+        }
+        if (ax_cb != 0u) {
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                ++ax_callback_invocations_;
+            }
+            invoke_ppc_callback(ax_cb, ctx, mem);
+            flush_pending_hle_callbacks(ctx, mem);
+        }
     }
-
-    if (dma_cb != 0u) {
-        invoke_ppc_callback(dma_cb, ctx, mem);
-    }
-
-    mix_chunk_and_sync(remaining);
 
     if (!pcm_out.empty()) {
         std::lock_guard<std::mutex> lock(mtx_);
@@ -790,6 +849,7 @@ void AudioAXInterface::aram_dma_transfer(
     uint32_t aram_addr,
     uint32_t length,
     Memory& mem) {
+    mmem_addr = normalize_gc_ram_vaddr(mmem_addr);
     if (length == 0u || !is_valid_ram_vaddr(mmem_addr)) {
         return;
     }
@@ -800,7 +860,8 @@ void AudioAXInterface::aram_dma_transfer(
     if (aram_addr >= aram_.size()) {
         return;
     }
-    const uint32_t max_len = std::min<uint32_t>(length, static_cast<uint32_t>(aram_.size()) - aram_addr);
+    const size_t max_len = (std::min)({static_cast<size_t>(length), aram_.size() - aram_addr,
+                                      Memory::ram_bytes_remaining(mmem_addr)});
     if (type == 0u) {
         // ARAM_DIR_MRAM_TO_ARAM
         for (uint32_t i = 0; i < max_len; ++i) {
@@ -816,6 +877,7 @@ void AudioAXInterface::aram_dma_transfer(
 
 uint32_t AudioAXInterface::aram_alloc(uint32_t size) {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (size > kAramSizeBytes - ar_stack_ptr_) return 0u;
     const uint32_t aligned = (size + 31u) & ~31u;
     if (ar_stack_ptr_ + aligned > kAramSizeBytes) {
         return 0u;
@@ -855,7 +917,12 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
         }
         case 0x801119CCu: { // AIReset()
             std::lock_guard<std::mutex> lock(mtx_);
+            ai_initialized_     = false;
             dma_enabled_        = false;
+            ai_dma_addr_        = 0u;
+            ai_dma_len_         = 0u;
+            ai_dma_read_off_    = 0u;
+            ai_has_next_dma_    = false;
             ai_dma_callback_    = 0;
             ai_stream_callback_ = 0;
             mem.write_u32(kSymAIInitFlag, 0u);
@@ -866,17 +933,34 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
         }
         case 0x80111328u: { // AIDCallback AIRegisterDMACallback(AIDCallback cb)
             std::lock_guard<std::mutex> lock(mtx_);
-            const uint32_t prev = ai_dma_callback_;
+            const uint32_t prev = mem.read_u32(kSymAIDCallback);
             ai_dma_callback_ = ctx.r[3];
             mem.write_u32(kSymAIDCallback, ai_dma_callback_);
+            if (prev != kFnAXOutAiCallback && ai_dma_callback_ == kFnAXOutAiCallback && ax_initialized_) {
+                // The movie is returning DMA ownership after releasing its buffers.
+                ai_dma_addr_ = kSymAXOutBuffer;
+                ai_dma_len_ = kAXFrameSamples * 4u;
+                ai_dma_read_off_ = 0u;
+                ai_has_next_dma_ = false;
+            }
             ctx.r[3] = prev;
             return true;
         }
         case 0x8011136Cu: { // AIInitDMA(u32 start_addr, u32 length)
             std::lock_guard<std::mutex> lock(mtx_);
-            ai_dma_addr_     = ctx.r[3];
-            ai_dma_len_      = ctx.r[4];
-            ai_dma_read_off_ = 0;
+            const uint32_t next_addr = normalize_gc_ram_vaddr(ctx.r[3]);
+            const uint32_t next_len  = ctx.r[4] & ~3u;
+            // Authentic Dolphin AI double-buffer latching: program shadow registers for the next block;
+            // latch immediately only when DMA is stopped or no active block is armed yet.
+            ai_next_dma_addr_ = next_addr;
+            ai_next_dma_len_  = next_len;
+            ai_has_next_dma_  = true;
+            if (!dma_enabled_ || ai_dma_len_ == 0u) {
+                ai_dma_addr_     = next_addr;
+                ai_dma_len_      = next_len;
+                ai_dma_read_off_ = 0u;
+                ai_has_next_dma_ = false;
+            }
             return true;
         }
         case 0x801113F4u: { // BOOL AIGetDMAEnableFlag()
@@ -885,14 +969,34 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
             return true;
         }
         case 0x80111404u: { // AIStartDMA()
-            std::lock_guard<std::mutex> lock(mtx_);
-            dma_enabled_ = true;
-            mem.write_u32(kSymAIDActive, 1u);
+            uint32_t start_cb = 0u;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                ai_dma_callback_ = mem.read_u32(kSymAIDCallback);
+                const bool starting_movie = ai_dma_callback_ == kFnThpAudioCallback &&
+                                            (!dma_enabled_ || ai_has_next_dma_) && g_audio_callback_depth == 0;
+                dma_enabled_ = true;
+                if (ai_has_next_dma_ && (starting_movie || ai_dma_len_ == 0u)) {
+                    ai_dma_addr_     = ai_next_dma_addr_;
+                    ai_dma_len_      = ai_next_dma_len_;
+                    ai_dma_read_off_ = 0u;
+                    ai_has_next_dma_ = false;
+                }
+                mem.write_u32(kSymAIDActive, 1u);
+                if (starting_movie && ai_dma_len_ != 0u) {
+                    start_cb = ai_dma_callback_;
+                }
+            }
+            // Prime the movie's second buffer while the initial DMA block plays.
+            if (start_cb != 0u) {
+                invoke_ai_dma_callback(start_cb, ctx, mem);
+            }
             return true;
         }
         case 0x8011141Cu: { // AIStopDMA()
             std::lock_guard<std::mutex> lock(mtx_);
             dma_enabled_ = false;
+            ai_dma_read_off_ = 0u;
             mem.write_u32(kSymAIDActive, 0u);
             return true;
         }
@@ -908,12 +1012,13 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
         }
         case 0x80111444u: { // u32 AIGetDMAStartAddr()
             std::lock_guard<std::mutex> lock(mtx_);
-            ctx.r[3] = ai_dma_addr_;
+            const uint32_t programmed_addr = ai_has_next_dma_ ? ai_next_dma_addr_ : ai_dma_addr_;
+            ctx.r[3] = programmed_addr & 0x3FFFFFFFu;
             return true;
         }
         case 0x80111460u: { // u32 AIGetDMALength()
             std::lock_guard<std::mutex> lock(mtx_);
-            ctx.r[3] = ai_dma_len_;
+            ctx.r[3] = ai_has_next_dma_ ? ai_next_dma_len_ : ai_dma_len_;
             return true;
         }
         case 0x80111470u: { // BOOL AICheckInit()
@@ -995,6 +1100,10 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
         }
         case 0x80111DC4u: { // ARStartDMA(u32 type, u32 mainmem_addr, u32 aram_addr, u32 length)
             aram_dma_transfer(ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6], mem);
+            if (ctx.r[3] != 0u) {
+                // ARAM -> MainRAM DMA (e.g. cShopCtrl::subShopLoadSuit overwriting fixed suit RAM buffer)
+                global_gx_3d_interface().invalidate_texture_cache();
+            }
             uint32_t cb = 0;
             {
                 std::lock_guard<std::mutex> lock(mtx_);
@@ -1068,7 +1177,7 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
             const uint32_t dst    = ctx.r[8];
             const uint32_t len    = ctx.r[9];
             const uint32_t cb     = ctx.r[10];
-            if (is_valid_ram_vaddr(req_va)) {
+            if (req_va != 0u && Memory::ram_bytes_remaining(req_va) >= 32u) {
                 mem.write_u32(req_va + 0u, 0u);
                 mem.write_u32(req_va + 4u, ctx.r[4]); // owner
                 mem.write_u32(req_va + 8u, type);
@@ -1082,6 +1191,7 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
                 aram_dma_transfer(0u, src, dst, len, mem);
             } else {
                 aram_dma_transfer(1u, dst, src, len, mem);
+                global_gx_3d_interface().invalidate_texture_cache();
             }
             if (is_valid_code_vaddr(cb)) {
                 // AramDmaTrans (0x8007C0FC) & zero_buff_clear (0x8013BDE4) busy-wait inline without HLE polls;
@@ -1202,6 +1312,17 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
 
             std::lock_guard<std::mutex> lock(mtx_);
             ax_initialized_ = true;
+            ai_initialized_ = true;
+            if (mem.read_u32(kSymAIDCallback) == 0u) {
+                ai_dma_callback_ = kFnAXOutAiCallback;
+                mem.write_u32(kSymAIDCallback, ai_dma_callback_);
+                ai_dma_addr_ = kSymAXOutBuffer;
+                ai_dma_len_ = kAXFrameSamples * 4u;
+                ai_dma_read_off_ = 0u;
+                ai_has_next_dma_ = false;
+                dma_enabled_ = true;
+                mem.write_u32(kSymAIDActive, 1u);
+            }
             mem.write_u32(kSymAXDSPInitFlag, 1u);
             mem.write_u32(kSymAXDSPDoneFlag, 1u);
             mem.write_u32(kSymAXOutDspReady, 1u);
@@ -1213,7 +1334,18 @@ bool AudioAXInterface::dispatch_audio_call(uint32_t vaddr, PPCContext& ctx, Memo
         case 0x8015129Cu: { // AXQuit()
             std::lock_guard<std::mutex> lock(mtx_);
             ax_initialized_   = false;
+            ax_sample_accum_  = 0u;
             ax_user_callback_ = 0;
+            if (mem.read_u32(kSymAIDCallback) == kFnAXOutAiCallback) {
+                ai_dma_callback_ = 0u;
+                dma_enabled_ = false;
+                ai_dma_addr_ = 0u;
+                ai_dma_len_ = 0u;
+                ai_dma_read_off_ = 0u;
+                ai_has_next_dma_ = false;
+                mem.write_u32(kSymAIDCallback, 0u);
+                mem.write_u32(kSymAIDActive, 0u);
+            }
             mem.write_u32(kSymAXUserFrameCb, 0u);
             mem.write_u32(kSymAXDSPInitFlag, 0u);
             mem.write_u32(kSymAXOutDspReady, 0u);

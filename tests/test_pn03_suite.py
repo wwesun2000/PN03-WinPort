@@ -68,7 +68,7 @@ class TestPN03StaticRecompAndRuntime(unittest.TestCase):
             self.assertTrue(os.path.getsize(os.path.join(subsys_dir, fname)) > 100_000)
 
         hl_dir = os.path.join(PROJECT_ROOT, "src", "decompiled_hl")
-        hl_files = sorted(os.listdir(hl_dir))
+        hl_files = sorted(f for f in os.listdir(hl_dir) if f.endswith(".cpp"))
         self.assertEqual(len(hl_files), 14)
 
         tools_rel_cpp = os.path.join(PROJECT_ROOT, "src", "decompiled", "tools_rel_decompiled.cpp")

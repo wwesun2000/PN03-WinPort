@@ -49,6 +49,7 @@ public:
     uint32_t vulkan_api_version() const { return vk_api_version_; }
 
     void mark_close_requested() { close_requested_ = true; }
+    void mark_window_destroyed() { close_requested_ = true; hwnd_ = nullptr; }
     void handle_window_resize(uint32_t width, uint32_t height);
 
     static void enable_process_dpi_awareness();

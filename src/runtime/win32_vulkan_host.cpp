@@ -31,7 +31,7 @@ namespace {
 
 constexpr uint32_t kMaxFramesInFlight        = 2u;
 constexpr size_t   kGxUboStride              = 256u; // Spec max minUniformBufferOffsetAlignment <= 256
-constexpr size_t   kMaxGxUboSlotsPerFrame    = 8192u;
+constexpr size_t   kMaxGxUboSlotsPerFrame    = 16384u;
 constexpr uint32_t kDescPoolChunkSets        = 4096u;
 constexpr size_t   kMaxCachedGcTextures      = 2048u;
 constexpr size_t   kMaxCachedGcTextureBytes  = 256u * 1024u * 1024u;
@@ -139,6 +139,10 @@ LRESULT CALLBACK PN03VulkanWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (host) host->mark_close_requested();
             DestroyWindow(hwnd);
             return 0;
+        case WM_NCDESTROY:
+            if (host) host->mark_window_destroyed();
+            release_pn03_window_icon(hwnd);
+            break;
         case WM_DESTROY:
             if (host) host->mark_close_requested();
             return 0;
@@ -220,8 +224,8 @@ struct Win32VulkanHost::Impl {
     std::vector<vk::VkDescriptorPool>   gx_desc_pools;
 
     // Pipelines
-    // [cull 0..2][depth 0..2 (none, ro, rw)][blend 0..2 (opaque, alpha, add)]
-    vk::VkPipeline                      gx_pipelines[3][3][3]{};
+    // [cull 0..2][depth 0..2 (none, ro, rw)][blend 0..3 (opaque, alpha, add_alpha, add_one)]
+    vk::VkPipeline                      gx_pipelines[3][3][4]{};
     vk::VkPipeline                      overlay_pipeline = nullptr;
     vk::VkPipeline                      fxaa_pipeline    = nullptr;
     vk::VkPipeline                      blit_pipeline    = nullptr;
@@ -237,6 +241,8 @@ struct Win32VulkanHost::Impl {
     CachedTexture                       default_white_tex{};
     std::unordered_map<uint64_t, CachedTexture>        tex_cache;
     size_t                                             tex_cache_bytes  = 0u;
+    uint64_t                                           last_tex_invalidation_gen = 0u;
+    std::unordered_map<uint64_t, vk::VkImageView>      frame_tex_view_dedup;
     std::unordered_map<std::string, CachedTexture>     text_cache;
     std::unordered_map<TexDescKey, vk::VkDescriptorSet, TexDescKeyHash> tex_desc_cache;
     uint64_t                                           cache_frame_tick = 1u;
@@ -413,15 +419,9 @@ struct Win32VulkanHost::Impl {
         }
     }
 
-    void recover_after_aborted_acquire(FrameSlot& slot) {
-        vk.vkDeviceWaitIdle(device);
-        if (slot.image_available_sem) {
-            vk.vkDestroySemaphore(device, slot.image_available_sem, nullptr);
-            slot.image_available_sem = nullptr;
-        }
-        vk::VkSemaphoreCreateInfo semci{};
-        semci.sType = vk::VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-        vk.vkCreateSemaphore(device, &semci, nullptr, &slot.image_available_sem);
+    void discard_pending_uploads(std::vector<PendingImageUpload>& pending) {
+        for (auto& upload : pending) destroy_buffer(upload.staging_buf, upload.staging_mem);
+        pending.clear();
     }
 
     bool create_image_2d(
@@ -622,21 +622,20 @@ struct Win32VulkanHost::Impl {
                 return false;
             }
         }
-        vk.vkResetCommandBuffer(one_time_cmd, 0u);
+        if (vk.vkResetCommandBuffer(one_time_cmd, 0u) != vk::VK_SUCCESS) return false;
         vk::VkCommandBufferBeginInfo bi{};
         bi.sType = vk::VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = vk::VK_COMMAND_BUFFER_USAGE_ONE_TIME_BIT;
-        vk.vkBeginCommandBuffer(one_time_cmd, &bi);
+        if (vk.vkBeginCommandBuffer(one_time_cmd, &bi) != vk::VK_SUCCESS) return false;
         fn(one_time_cmd);
-        vk.vkEndCommandBuffer(one_time_cmd);
+        if (vk.vkEndCommandBuffer(one_time_cmd) != vk::VK_SUCCESS) return false;
 
         vk::VkSubmitInfo si{};
         si.sType              = vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1u;
         si.pCommandBuffers    = &one_time_cmd;
-        const bool ok = (vk.vkQueueSubmit(graphics_queue, 1u, &si, nullptr) == vk::VK_SUCCESS);
-        vk.vkQueueWaitIdle(graphics_queue);
-        return ok;
+        return vk.vkQueueSubmit(graphics_queue, 1u, &si, nullptr) == vk::VK_SUCCESS &&
+               vk.vkQueueWaitIdle(graphics_queue) == vk::VK_SUCCESS;
     }
 
     vk::VkShaderModule create_shader_module(const uint32_t* words, size_t word_count) {
@@ -676,8 +675,8 @@ struct Win32VulkanHost::Impl {
     ) {
         if (!view0) view0 = default_white_tex.view;
         if (!view1) view1 = default_white_tex.view;
-        const uint32_t s0 = (samp0_idx < 9u && samplers[samp0_idx]) ? samp0_idx : 4u;
-        const uint32_t s1 = (samp1_idx < 9u && samplers[samp1_idx]) ? samp1_idx : 4u;
+        const uint32_t s0 = (samp0_idx < 9u && samplers[samp0_idx]) ? samp0_idx : 9u;
+        const uint32_t s1 = (samp1_idx < 9u && samplers[samp1_idx]) ? samp1_idx : 9u;
         const TexDescKey key{
             reinterpret_cast<uint64_t>(view0),
             reinterpret_cast<uint64_t>(view1),
@@ -714,12 +713,12 @@ struct Win32VulkanHost::Impl {
         buf_info.range  = sizeof(GXSceneConstantsCPU);
 
         vk::VkDescriptorImageInfo img0{};
-        img0.sampler     = samplers[s0] ? samplers[s0] : sampler_linear_clamp;
+        img0.sampler     = s0 < 9u ? samplers[s0] : sampler_linear_clamp;
         img0.imageView   = view0;
         img0.imageLayout = vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
         vk::VkDescriptorImageInfo img1{};
-        img1.sampler     = samplers[s1] ? samplers[s1] : sampler_linear_clamp;
+        img1.sampler     = s1 < 9u ? samplers[s1] : sampler_linear_clamp;
         img1.imageView   = view1;
         img1.imageLayout = vk::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
@@ -760,15 +759,30 @@ struct Win32VulkanHost::Impl {
         if (tex.width == 0u || tex.height == 0u || tex.data_vaddr < kGcRamBase) {
             return default_white_tex.view;
         }
-        const uint64_t key =
+        const uint64_t tlut_key = tlut.has_snapshot
+            ? tlut.snapshot_hash
+            : ((static_cast<uint64_t>(tlut.data_vaddr) << 16) ^ (static_cast<uint64_t>(tlut.format) << 8) ^ tlut.num_entries);
+        const uint64_t addr_key =
             (static_cast<uint64_t>(tex.data_vaddr) << 32) ^
-            (static_cast<uint64_t>(tlut.data_vaddr & 0xFFFFFu) << 12) ^
+            (tlut_key * 1099511628211ULL) ^
             (static_cast<uint64_t>(tex.width) << 16) ^
             static_cast<uint64_t>(tex.height) ^
             (static_cast<uint64_t>(tex.format & 0xFu) << 28);
+        const uint64_t cur_gen = gx.texture_invalidation_generation();
+        if (cur_gen == last_tex_invalidation_gen) {
+            auto fit = frame_tex_view_dedup.find(addr_key);
+            if (fit != frame_tex_view_dedup.end()) {
+                return fit->second;
+            }
+        } else {
+            frame_tex_view_dedup.clear();
+            last_tex_invalidation_gen = cur_gen;
+        }
+        const uint64_t key = gx.compute_gc_texture_content_hash(mem, tex, &tlut);
         auto it = tex_cache.find(key);
         if (it != tex_cache.end()) {
             it->second.last_used_frame = cache_frame_tick;
+            frame_tex_view_dedup[addr_key] = it->second.view;
             return it->second.view;
         }
         std::vector<uint8_t> rgba = gx.decode_gc_texture_to_rgba8(mem, tex, &tlut);
@@ -807,6 +821,7 @@ struct Win32VulkanHost::Impl {
         }
         tex_cache_bytes += ct.byte_size;
         tex_cache[key] = ct;
+        frame_tex_view_dedup[addr_key] = ct.view;
         return ct.view;
     }
 
@@ -927,8 +942,8 @@ struct Win32VulkanHost::Impl {
         vk::VkPipelineColorBlendAttachmentState cba{};
         cba.colorWriteMask      = vk::VK_COLOR_COMPONENT_ALL;
         cba.blendEnable         = (blend_idx > 0u) ? vk::VK_TRUE : vk::VK_FALSE;
-        cba.srcColorBlendFactor = vk::VK_BLEND_FACTOR_SRC_ALPHA;
-        cba.dstColorBlendFactor = (blend_idx == 2u) ? vk::VK_BLEND_FACTOR_ONE : vk::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cba.srcColorBlendFactor = (blend_idx == 3u) ? vk::VK_BLEND_FACTOR_ONE : vk::VK_BLEND_FACTOR_SRC_ALPHA;
+        cba.dstColorBlendFactor = (blend_idx >= 2u) ? vk::VK_BLEND_FACTOR_ONE : vk::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         cba.colorBlendOp        = vk::VK_BLEND_OP_ADD;
         cba.srcAlphaBlendFactor = vk::VK_BLEND_FACTOR_ONE;
         cba.dstAlphaBlendFactor = vk::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -977,7 +992,7 @@ struct Win32VulkanHost::Impl {
     ) {
         const uint32_t c = (cull_idx <= 2u) ? cull_idx : 0u;
         const uint32_t d = (depth_idx <= 2u) ? depth_idx : 1u;
-        const uint32_t b = (blend_idx <= 2u) ? blend_idx : 1u;
+        const uint32_t b = (blend_idx <= 3u) ? blend_idx : 1u;
         if (!gx_pipelines[c][d][b]) {
             gx_pipelines[c][d][b] = create_gx_pipeline(
                 efb_render_pass, sample_count_to_vk(msaa_samples), c, d, b);
@@ -1088,7 +1103,7 @@ struct Win32VulkanHost::Impl {
     void destroy_gx_pipelines() {
         for (uint32_t c = 0; c < 3u; ++c) {
             for (uint32_t d = 0; d < 3u; ++d) {
-                for (uint32_t b = 0; b < 3u; ++b) {
+                for (uint32_t b = 0; b < 4u; ++b) {
                     if (gx_pipelines[c][d][b]) {
                         vk.vkDestroyPipeline(device, gx_pipelines[c][d][b], nullptr);
                         gx_pipelines[c][d][b] = nullptr;
@@ -1105,7 +1120,7 @@ Win32VulkanHost::~Win32VulkanHost() {
     if (!impl_) return;
 #ifdef _WIN32
     if (impl_->device) {
-        impl_->vk.vkDeviceWaitIdle(impl_->device);
+        if (impl_->vk.vkDeviceWaitIdle) impl_->vk.vkDeviceWaitIdle(impl_->device);
 
         for (auto& kv : impl_->tex_cache) {
             impl_->destroy_image(kv.second.img, kv.second.mem, kv.second.view);
@@ -1670,13 +1685,17 @@ bool Win32VulkanHost::recreate_swapchain_for_resize(uint32_t width, uint32_t hei
         (caps.currentExtent.width != 0xFFFFFFFFu && (caps.currentExtent.width == 0u || caps.currentExtent.height == 0u))) {
         return false;
     }
-    impl_->vk.vkDeviceWaitIdle(impl_->device);
+    if (impl_->vk.vkDeviceWaitIdle(impl_->device) != vk::VK_SUCCESS) {
+        close_requested_ = true;
+        return false;
+    }
     destroy_swapchain_and_views();
     swapchain_width_  = width;
     swapchain_height_ = height;
     std::string err_msg;
     if (!create_swapchain_and_views(err_msg)) {
         PN03_LOGF(LogLevel::Error, "VULKAN", "Swapchain recreate failed: %s", err_msg.c_str());
+        destroy_swapchain_and_views();
         return false;
     }
     uint32_t new_efb_w = 0u, new_efb_h = 0u;
@@ -1685,6 +1704,7 @@ bool Win32VulkanHost::recreate_swapchain_for_resize(uint32_t width, uint32_t hei
         destroy_offscreen_efb();
         if (!create_offscreen_efb_and_postprocess(err_msg)) {
             PN03_LOGF(LogLevel::Error, "VULKAN", "EFB resize recreate failed: %s", err_msg.c_str());
+            close_requested_ = true;
             return false;
         }
     }
@@ -1933,7 +1953,10 @@ bool Win32VulkanHost::create_render_window_and_vulkan(std::string& err_msg, bool
     lsci.addressModeV = vk::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     lsci.addressModeW = vk::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     lsci.maxLod       = 16.0f;
-    impl_->vk.vkCreateSampler(impl_->device, &lsci, nullptr, &impl_->sampler_linear_clamp);
+    if (impl_->vk.vkCreateSampler(impl_->device, &lsci, nullptr, &impl_->sampler_linear_clamp) != vk::VK_SUCCESS) {
+        err_msg = "Failed to create fallback Vulkan sampler.";
+        return false;
+    }
 
     // Persistent dynamic GX UBO buffer (kMaxFramesInFlight * kMaxGxUboSlotsPerFrame * 256 bytes = 4 MB)
     const size_t total_gx_ubo_bytes = kMaxFramesInFlight * kMaxGxUboSlotsPerFrame * kGxUboStride;
@@ -1999,9 +2022,14 @@ bool Win32VulkanHost::create_render_window_and_vulkan(std::string& err_msg, bool
         err_msg = "Failed to create default white Vulkan texture.";
         return false;
     }
-    impl_->submit_one_time_commands([&](vk::VkCommandBuffer cmd) {
+    const bool uploaded = impl_->submit_one_time_commands([&](vk::VkCommandBuffer cmd) {
         impl_->record_pending_uploads(cmd, init_uploads, impl_->frames[0]);
     });
+    if (!uploaded) {
+        impl_->discard_pending_uploads(init_uploads);
+        err_msg = "Failed to upload the default white Vulkan texture.";
+        return false;
+    }
     impl_->free_staging_garbage(impl_->frames[0]);
 
     if (!create_swapchain_and_views(err_msg) || !create_offscreen_efb_and_postprocess(err_msg)) {
@@ -2050,7 +2078,8 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
     last_rendered_batches_   = batches.size();
     last_rendered_triangles_ = indices.size() / 3u;
 
-    if (!initialized_ || !impl_ || !impl_->device || swapchain_width_ == 0u || swapchain_height_ == 0u) {
+    if (!initialized_ || close_requested_ || !impl_ || !impl_->device ||
+        swapchain_width_ == 0u || swapchain_height_ == 0u) {
         return;
     }
 #ifdef _WIN32
@@ -2077,7 +2106,15 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
     const uint32_t fi = impl_->frame_cursor % kMaxFramesInFlight;
     auto& slot = impl_->frames[fi];
 
-    impl_->vk.vkWaitForFences(impl_->device, 1u, &slot.in_flight_fence, vk::VK_TRUE, ~0ULL);
+    auto stop_on_error = [&](const char* operation, vk::VkResult result) {
+        PN03_LOGF(LogLevel::Error, "VULKAN", "%s failed (%d)", operation, result);
+        close_requested_ = true;
+    };
+    const auto waited = impl_->vk.vkWaitForFences(impl_->device, 1u, &slot.in_flight_fence, vk::VK_TRUE, ~0ULL);
+    if (waited != vk::VK_SUCCESS) {
+        stop_on_error("vkWaitForFences", waited);
+        return;
+    }
     impl_->free_staging_garbage(slot);
     ++impl_->cache_frame_tick;
     impl_->recycle_descriptor_pools_if_needed();
@@ -2102,6 +2139,7 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
             impl_->device, impl_->swapchain, ~0ULL, slot.image_available_sem, nullptr, &img_idx);
     }
     if (acq != vk::VK_SUCCESS && acq != vk::VK_SUBOPTIMAL_KHR) {
+        if (acq != vk::VK_ERROR_OUT_OF_DATE_KHR) stop_on_error("vkAcquireNextImageKHR", acq);
         return;
     }
 
@@ -2135,15 +2173,15 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
         };
 
         for (const auto& item : overlays) {
+            if (!std::isfinite(item.scale) || item.scale <= 0.0f ||
+                !std::isfinite(item.x) || !std::isfinite(item.y)) continue;
             int tw = 0, th = 0;
             vk::VkImageView tv = impl_->get_or_create_text_view(item.text, tw, th, pending_uploads);
             if (!tv || tw <= 0 || th <= 0) continue;
-            vk::VkDescriptorSet ds = impl_->get_or_create_gx_desc_set(tv, 0u, impl_->default_white_tex.view, 4u);
+            vk::VkDescriptorSet ds = impl_->get_or_create_gx_desc_set(tv, 9u, impl_->default_white_tex.view, 9u);
             if (!ds) continue;
-            const float w  = static_cast<float>(tw) * item.scale;
-            const float h  = static_cast<float>(th) * item.scale;
-            const float ix = (std::min)(item.x, src_x + (std::max)(4.0f, src_w - w - 28.0f));
-            const float iy = (std::min)(item.y, src_y + (std::max)(4.0f, src_h - h - 4.0f));
+            const auto [ix, iy, w, h] = fit_overlay_text_rect(
+                item.x, item.y, item.scale, tw, th, src_x, src_y, src_w, src_h);
             const float r  = ((item.rgba >> 24) & 0xFFu) / 255.0f;
             const float g  = ((item.rgba >> 16) & 0xFFu) / 255.0f;
             const float b  = ((item.rgba >> 8)  & 0xFFu) / 255.0f;
@@ -2185,15 +2223,34 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
     GXSceneConstantsCPU prev_cdata{};
     uint32_t last_ubo_dyn_off = static_cast<uint32_t>(frame_ubo_base_slot * kGxUboStride);
 
+    impl_->frame_tex_view_dedup.clear();
+    impl_->last_tex_invalidation_gen = gx.texture_invalidation_generation();
     if (has_batches) {
         prepared_batches.reserve(batches.size());
         for (const auto& batch : batches) {
-            if (batch.index_offset + batch.index_count > gx_i_count) break;
+            if (!host_batch_indices_fit(batch, indices, gx_i_count, gx_v_count, verts.size()) ||
+                !host_viewport_is_finite(batch.viewport)) continue;
             if (batch.cull_mode == 3u) continue;
 
-            const bool full_efb = should_ortho_batch_fill_efb(
+            bool full_efb = should_ortho_batch_fill_efb(
                 batch, verts.data(), gx_v_count, indices.data(), gx_i_count,
                 src_x, src_y, src_w, src_h);
+            bool widen_ortho_proj = false;
+            if (!full_efb && batch.proj_type == 1u && cfg_.aspect_ratio != AspectRatioMode::Original_4_3 &&
+                batch.index_count > 0u) {
+                const uint32_t check_n = (std::min)(batch.index_count, 64u);
+                for (uint32_t ii = 0u; ii < check_n; ++ii) {
+                    const uint32_t vi = indices[batch.index_offset + ii];
+                    if (vi < gx_v_count) {
+                        const float vx = verts[vi].pos[0];
+                        if (vx < src_x - 2.0f || vx > src_x + src_w + 2.0f) {
+                            full_efb = true;
+                            widen_ortho_proj = true;
+                            break;
+                        }
+                    }
+                }
+            }
             const HostViewportRect eb = compute_2d_ortho_efb_bounds(efb_width_, efb_height_, full_efb);
             const float sx = eb.width  / src_w;
             const float sy = eb.height / src_h;
@@ -2208,26 +2265,23 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
 
             vk::VkViewport bvp{vp_x, vp_y + vp_h, vp_w, -vp_h, min_d, max_d};
 
-            const int32_t sc_x = static_cast<int32_t>(batch.scissor[0]) - static_cast<int32_t>(dsrc[0]);
-            const int32_t sc_y = static_cast<int32_t>(batch.scissor[1]) - static_cast<int32_t>(dsrc[1]);
-            const uint32_t raw_sw = (batch.scissor[2] > 0u) ? batch.scissor[2] : static_cast<uint32_t>(src_w);
-            const uint32_t raw_sh = (batch.scissor[3] > 0u) ? batch.scissor[3] : static_cast<uint32_t>(src_h);
-            const int32_t sl = static_cast<int32_t>(std::clamp(
-                eb.x + static_cast<float>(sc_x) * sx, 0.0f, static_cast<float>(efb_width_)));
-            const int32_t st = static_cast<int32_t>(std::clamp(
-                eb.y + static_cast<float>(sc_y) * sy, 0.0f, static_cast<float>(efb_height_)));
-            const int32_t sr = static_cast<int32_t>(std::clamp(
-                eb.x + static_cast<float>(sc_x + static_cast<int32_t>(raw_sw)) * sx + 0.5f,
-                static_cast<float>(sl), static_cast<float>(efb_width_)));
-            const int32_t sb = static_cast<int32_t>(std::clamp(
-                eb.y + static_cast<float>(sc_y + static_cast<int32_t>(raw_sh)) * sy + 0.5f,
-                static_cast<float>(st), static_cast<float>(efb_height_)));
-            vk::VkRect2D bsc{{sl, st}, {static_cast<uint32_t>((std::max)(0, sr - sl)), static_cast<uint32_t>((std::max)(0, sb - st))}};
+            if (batch.scissor[2] == 0u || batch.scissor[3] == 0u) continue;
+            const auto scissor = compute_batch_scissor(
+                batch, dsrc, src_w, src_h, eb, efb_width_, efb_height_, cfg_.aspect_ratio);
+            if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) continue;
+            const vk::VkRect2D bsc{{scissor.left, scissor.top},
+                {static_cast<uint32_t>(scissor.right - scissor.left), static_cast<uint32_t>(scissor.bottom - scissor.top)}};
 
             GXSceneConstantsCPU cdata{};
             std::memcpy(cdata.uProjection, batch.proj_mtx, sizeof(cdata.uProjection));
             if (std::fabs(cdata.uProjection[0][0] - 1.0f) < 1e-4f && std::fabs(cdata.uProjection[1][1] - 1.0f) < 1e-4f) {
                 fill_ortho_rect(cdata.uProjection, src_x, src_y, src_w, src_h);
+            }
+            if (widen_ortho_proj && efb_height_ > 0u) {
+                const float efb_aspect = static_cast<float>(efb_width_) / static_cast<float>(efb_height_);
+                const float x_scale = (4.0f / 3.0f) / (std::max)(1.0f, efb_aspect);
+                cdata.uProjection[0][0] *= x_scale;
+                cdata.uProjection[0][3] *= x_scale;
             }
             cdata.uModelView[0][0] = cdata.uModelView[1][1] = cdata.uModelView[2][2] = cdata.uModelView[3][3] = 1.0f;
             std::memcpy(cdata.uTevColor0, batch.tev_color, sizeof(cdata.uTevColor0));
@@ -2242,14 +2296,13 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
 
             uint32_t dyn_off = last_ubo_dyn_off;
             if (!has_prev_cdata || std::memcmp(&prev_cdata, &cdata, sizeof(cdata)) != 0) {
-                if (ubo_slot_cursor + 1u < kMaxGxUboSlotsPerFrame) {
-                    const size_t abs_slot = frame_ubo_base_slot + ubo_slot_cursor++;
-                    dyn_off = static_cast<uint32_t>(abs_slot * kGxUboStride);
-                    std::memcpy(static_cast<uint8_t*>(impl_->gx_ubo_mapped) + dyn_off, &cdata, sizeof(cdata));
-                    prev_cdata = cdata;
-                    has_prev_cdata = true;
-                    last_ubo_dyn_off = dyn_off;
-                }
+                if (ubo_slot_cursor + 1u >= kMaxGxUboSlotsPerFrame) continue;
+                const size_t abs_slot = frame_ubo_base_slot + ubo_slot_cursor++;
+                dyn_off = static_cast<uint32_t>(abs_slot * kGxUboStride);
+                std::memcpy(static_cast<uint8_t*>(impl_->gx_ubo_mapped) + dyn_off, &cdata, sizeof(cdata));
+                prev_cdata = cdata;
+                has_prev_cdata = true;
+                last_ubo_dyn_off = dyn_off;
             }
 
             uint32_t s0_idx = 4u;
@@ -2274,7 +2327,9 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
             const uint32_t cull_idx  = (batch.cull_mode == 1u || batch.cull_mode == 2u) ? batch.cull_mode : 0u;
             const uint32_t depth_idx = !batch.z_enable ? 0u : (batch.z_write ? 2u : 1u);
             const uint32_t blend_idx = (batch.blend_type == 0u) ? 0u :
-                                       ((batch.blend_type == 1u && batch.blend_dst == 1u) ? 2u : 1u);
+                                       ((batch.blend_type == 1u && batch.blend_dst == 1u)
+                                            ? ((batch.blend_src == 1u) ? 3u : 2u)
+                                            : 1u);
             vk::VkPipeline pipe = impl_->get_or_create_gx_pipeline(efb_msaa_samples_, cull_idx, depth_idx, blend_idx);
             if (!pipe || !ds) continue;
 
@@ -2310,13 +2365,14 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
 
     // Record command buffer
     vk::VkCommandBuffer cmd = slot.cmd_buf;
-    impl_->vk.vkResetCommandBuffer(cmd, 0u);
+    const auto reset_cmd = impl_->vk.vkResetCommandBuffer(cmd, 0u);
     vk::VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = vk::VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = vk::VK_COMMAND_BUFFER_USAGE_ONE_TIME_BIT;
-    if (impl_->vk.vkBeginCommandBuffer(cmd, &cbbi) != vk::VK_SUCCESS) {
-        impl_->recover_after_aborted_acquire(slot);
-        recreate_swapchain_for_resize(swapchain_width_, swapchain_height_);
+    const auto began = reset_cmd == vk::VK_SUCCESS ? impl_->vk.vkBeginCommandBuffer(cmd, &cbbi) : reset_cmd;
+    if (began != vk::VK_SUCCESS) {
+        impl_->discard_pending_uploads(pending_uploads);
+        stop_on_error("Vulkan command buffer reset/begin", began);
         return;
     }
 
@@ -2348,6 +2404,8 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
         impl_->vk.vkCmdBindIndexBuffer(cmd, slot.dyn_ib, 0u, vk::VK_INDEX_TYPE_UINT32);
 
         vk::VkPipeline prev_pipe = nullptr;
+        vk::VkDescriptorSet prev_desc = nullptr;
+        uint32_t prev_ubo_off = 0xFFFFFFFFu;
         bool has_prev_vp = false;
         vk::VkViewport prev_vp{};
         bool has_prev_sc = false;
@@ -2368,8 +2426,12 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
                 has_prev_sc = true;
                 impl_->vk.vkCmdSetScissor(cmd, 0u, 1u, &pb.sc);
             }
-            impl_->vk.vkCmdBindDescriptorSets(
-                cmd, 0u, impl_->gx_pl, 0u, 1u, &pb.desc, 1u, &pb.ubo_dyn_off);
+            if (pb.desc != prev_desc || pb.ubo_dyn_off != prev_ubo_off) {
+                prev_desc = pb.desc;
+                prev_ubo_off = pb.ubo_dyn_off;
+                impl_->vk.vkCmdBindDescriptorSets(
+                    cmd, 0u, impl_->gx_pl, 0u, 1u, &pb.desc, 1u, &pb.ubo_dyn_off);
+            }
             impl_->vk.vkCmdDrawIndexed(cmd, pb.index_count, 1u, pb.index_offset, 0, 0u);
         }
     }
@@ -2414,13 +2476,17 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
     }
     impl_->vk.vkCmdEndRenderPass(cmd);
 
-    if (impl_->vk.vkEndCommandBuffer(cmd) != vk::VK_SUCCESS) {
-        impl_->recover_after_aborted_acquire(slot);
-        recreate_swapchain_for_resize(swapchain_width_, swapchain_height_);
+    const auto ended = impl_->vk.vkEndCommandBuffer(cmd);
+    if (ended != vk::VK_SUCCESS) {
+        stop_on_error("vkEndCommandBuffer", ended);
         return;
     }
 
-    impl_->vk.vkResetFences(impl_->device, 1u, &slot.in_flight_fence);
+    const auto reset_fence = impl_->vk.vkResetFences(impl_->device, 1u, &slot.in_flight_fence);
+    if (reset_fence != vk::VK_SUCCESS) {
+        stop_on_error("vkResetFences", reset_fence);
+        return;
+    }
     const vk::VkFlags wait_stage = vk::VK_PIPELINE_STAGE_COLOR_ATT_OUT_BIT;
     vk::VkSemaphore signal_sem = impl_->render_finished_sems[img_idx];
     vk::VkSubmitInfo si{};
@@ -2432,9 +2498,9 @@ void Win32VulkanHost::render_gx_internal(const Memory* mem, GX3DInterface& gx) {
     si.pCommandBuffers      = &cmd;
     si.signalSemaphoreCount = 1u;
     si.pSignalSemaphores    = &signal_sem;
-    if (impl_->vk.vkQueueSubmit(impl_->graphics_queue, 1u, &si, slot.in_flight_fence) != vk::VK_SUCCESS) {
-        impl_->recover_after_aborted_acquire(slot);
-        recreate_swapchain_for_resize(swapchain_width_, swapchain_height_);
+    const auto submitted = impl_->vk.vkQueueSubmit(impl_->graphics_queue, 1u, &si, slot.in_flight_fence);
+    if (submitted != vk::VK_SUCCESS) {
+        stop_on_error("vkQueueSubmit", submitted);
         return;
     }
 
@@ -2454,7 +2520,7 @@ void Win32VulkanHost::flush_vulkan() {
 }
 
 void Win32VulkanHost::end_vulkan_frame_and_present() {
-    if (!initialized_ || !impl_ || !impl_->swapchain) return;
+    if (!initialized_ || close_requested_ || !impl_ || !impl_->swapchain) return;
     if (!impl_->frame_submitted) {
         submit_empty_clear_frame_if_needed();
     }
@@ -2473,11 +2539,14 @@ void Win32VulkanHost::end_vulkan_frame_and_present() {
     impl_->frame_submitted = false;
     if (pr == vk::VK_ERROR_OUT_OF_DATE_KHR || pr == vk::VK_SUBOPTIMAL_KHR) {
         recreate_swapchain_for_resize(swapchain_width_, swapchain_height_);
+    } else if (pr != vk::VK_SUCCESS) {
+        PN03_LOGF(LogLevel::Error, "VULKAN", "vkQueuePresentKHR failed (%d)", pr);
+        close_requested_ = true;
     }
 }
 
 bool Win32VulkanHost::dump_framebuffer_bmp(const std::string& path) {
-    if (!initialized_ || !impl_ || !impl_->device || !impl_->capture_render_pass ||
+    if (!initialized_ || close_requested_ || !impl_ || !impl_->device || !impl_->capture_render_pass ||
         swapchain_width_ == 0u || swapchain_height_ == 0u) {
         return false;
     }
@@ -2488,7 +2557,7 @@ bool Win32VulkanHost::dump_framebuffer_bmp(const std::string& path) {
         return false;
     }
 
-    impl_->vk.vkQueueWaitIdle(impl_->graphics_queue);
+    if (impl_->vk.vkQueueWaitIdle(impl_->graphics_queue) != vk::VK_SUCCESS) return false;
 
     // Render Pass 2 (FXAA/Blit from efb_resolved_view + overlays) into a dedicated TRANSFER_SRC offscreen
     // image so readback never accesses a presented swapchain image or depends on swapchain_transfer_src.

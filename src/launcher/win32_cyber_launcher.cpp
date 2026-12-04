@@ -165,7 +165,29 @@ enum HitZoneId : int {
     HZ_SW_CHEAT_GOD = 31,
     HZ_SW_CHEAT_ENERGY = 32,
     HZ_SW_CHEAT_CREDITS = 33,
-    HZ_SW_CHEAT_SUITS = 34
+    HZ_SW_CHEAT_SUITS = 34,
+    HZ_TAB_GAMEPAD = 35,
+    HZ_TAB_KBMOUSE = 36,
+    HZ_KB_MOVE_UP = 37,
+    HZ_KB_MOVE_DOWN = 38,
+    HZ_KB_MOVE_LEFT = 39,
+    HZ_KB_MOVE_RIGHT = 40,
+    HZ_KB_CAM_UP = 41,
+    HZ_KB_CAM_DOWN = 42,
+    HZ_KB_CAM_LEFT = 43,
+    HZ_KB_CAM_RIGHT = 44,
+    HZ_KB_BTN_A = 45,
+    HZ_KB_BTN_B = 46,
+    HZ_KB_BTN_X = 47,
+    HZ_KB_BTN_Y = 48,
+    HZ_KB_BTN_L = 49,
+    HZ_KB_BTN_R = 50,
+    HZ_KB_BTN_Z = 51,
+    HZ_KB_BTN_START = 52,
+    HZ_KB_RESET_DEFAULTS = 53,
+    HZ_SW_MOUSE_ENABLE = 54,
+    HZ_SW_MOUSE_INVERT_Y = 55,
+    HZ_SLIDER_MOUSE_SENS = 56
 };
 
 struct HitZone {
@@ -204,6 +226,7 @@ struct LauncherUiState {
     HitZoneId hover_id = HZ_NONE;
     HitZoneId dragging_slider = HZ_NONE;
     HitZoneId listening_zone = HZ_NONE;
+    int input_tab = 0; // 0 = XInput Gamepad, 1 = Keyboard & Mouse
     WORD listen_prev_buttons = 0;
     bool listen_prev_lt = false;
     bool listen_prev_rt = false;
@@ -221,8 +244,9 @@ struct LauncherUiState {
 static void save_launcher_state(LauncherUiState& st) {
     if (!st.cfg) return;
     if (st.edit_iso && IsWindow(st.edit_iso)) {
-        wchar_t iso_buf[MAX_PATH * 2] = {0};
-        GetWindowTextW(st.edit_iso, iso_buf, MAX_PATH * 2);
+        std::wstring iso_buf(static_cast<size_t>(GetWindowTextLengthW(st.edit_iso)) + 1u, L'\0');
+        const int read = GetWindowTextW(st.edit_iso, iso_buf.data(), static_cast<int>(iso_buf.size()));
+        iso_buf.resize(static_cast<size_t>(read));
         std::string typed = wide_to_utf8(iso_buf);
         while (!typed.empty() && (typed.front() == ' ' || typed.front() == '\t' || typed.front() == '"')) {
             typed.erase(0, 1);
@@ -235,7 +259,9 @@ static void save_launcher_state(LauncherUiState& st) {
     const std::string target = !st.config_path.empty()
         ? st.config_path
         : RuntimeConfig::resolve_config_path();
-    st.cfg->save_to_json(target);
+    if (!st.cfg->save_to_json(target)) {
+        PN03_LOGF(LogLevel::Error, "LAUNCHER", "Could not save settings to %s", target.c_str());
+    }
 }
 
 static WORD pack_xinput_mask_from_state(const XboxInputState& x) {
@@ -308,15 +334,41 @@ static int detect_captured_xbox_source(WORD just_pressed, bool lt_edge, bool rt_
 }
 
 static std::wstring resolution_label(const RuntimeConfig& cfg) {
+    if (cfg.render_width >= 3840u) {
+        if (cfg.internal_scale_factor >= 6u) return L"3840x2160 4K (6x EFB)";
+        if (cfg.internal_scale_factor >= 3u) return L"3840x2160 4K (3x EFB)";
+        return L"3840x2160 4K (1x Native EFB)";
+    }
     if (cfg.internal_scale_factor <= 1u) {
         if (cfg.render_width >= 1920u) return L"1920x1080 FHD (1x Native EFB)";
         if (cfg.render_width >= 1280u) return L"1280x720 HD (1x Native EFB - iGPU)";
         return L"640x480 480p (1x Native EFB - Fastest)";
     }
-    if (cfg.render_width >= 3840u && cfg.internal_scale_factor >= 6u) return L"3840x2160 4K (6x EFB)";
     if (cfg.render_width >= 2560u && cfg.internal_scale_factor >= 4u) return L"2560x1440 QHD (4x EFB)";
     if (cfg.render_width >= 1920u && cfg.internal_scale_factor >= 3u) return L"1920x1080 FHD (3x EFB)";
     return L"1280x720 HD (2x EFB)";
+}
+
+static int* config_kb_ptr_for_zone(RuntimeConfig& cfg, HitZoneId id) {
+    switch (id) {
+        case HZ_KB_MOVE_UP:    return &cfg.kb_move_up;
+        case HZ_KB_MOVE_DOWN:  return &cfg.kb_move_down;
+        case HZ_KB_MOVE_LEFT:  return &cfg.kb_move_left;
+        case HZ_KB_MOVE_RIGHT: return &cfg.kb_move_right;
+        case HZ_KB_CAM_UP:     return &cfg.kb_cam_up;
+        case HZ_KB_CAM_DOWN:   return &cfg.kb_cam_down;
+        case HZ_KB_CAM_LEFT:   return &cfg.kb_cam_left;
+        case HZ_KB_CAM_RIGHT:  return &cfg.kb_cam_right;
+        case HZ_KB_BTN_A:      return &cfg.kb_btn_a;
+        case HZ_KB_BTN_B:      return &cfg.kb_btn_b;
+        case HZ_KB_BTN_X:      return &cfg.kb_btn_x;
+        case HZ_KB_BTN_Y:      return &cfg.kb_btn_y;
+        case HZ_KB_BTN_L:      return &cfg.kb_btn_l;
+        case HZ_KB_BTN_R:      return &cfg.kb_btn_r;
+        case HZ_KB_BTN_Z:      return &cfg.kb_btn_z;
+        case HZ_KB_BTN_START:  return &cfg.kb_btn_start;
+        default:               return nullptr;
+    }
 }
 
 static std::wstring display_mode_label(const RuntimeConfig& cfg) {
@@ -358,6 +410,7 @@ static std::wstring backend_label(const RuntimeConfig& cfg) {
 
 static std::wstring language_label(const RuntimeConfig& cfg) {
     switch (cfg.language) {
+        case GameLanguage::TraditionalChinese: return L"\u7E41\u9AD4\u4E2D\u6587 (Traditional Chinese)";
         case GameLanguage::SimplifiedChinese: return L"\u7B80\u4F53\u4E2D\u6587 (Simplified Chinese)";
         case GameLanguage::Japanese:          return L"\u65E5\u672C\u8A9E (Japanese)";
         case GameLanguage::German:            return L"Deutsch (/id/ger)";
@@ -1161,14 +1214,37 @@ static void render_launcher_to_graphics(Gdiplus::Graphics& g, int width, int hei
     draw_cyber_cheat_pill(g, st, HZ_SW_CHEAT_CREDITS, cp_x0, card_y + 395.0f, cp_w, cp_h, L"9.99M CREDITS",  st.cfg->cheat_infinite_credits, f_tiny);
     draw_cyber_cheat_pill(g, st, HZ_SW_CHEAT_SUITS,   cp_x1, card_y + 395.0f, cp_w, cp_h, L"ALL SUITS MAX",  st.cfg->cheat_unlock_all_suits, f_tiny);
 
-    // --- CARD 3: GAMEPAD CONTROLLER (SDL2 / XINPUT / DIRECTINPUT / WINMM) ---
-    draw_card_shell(g, card_x3, card_y, card_w, card_h, L"GAMEPAD CONTROLLER", st.cfg->enable_xinput, st.pad_connected, true, f_card_hdr);
+    // --- CARD 3: GAMEPAD CONTROLLER / KEYBOARD & MOUSE ---
+    draw_card_shell(g, card_x3, card_y, card_w, card_h,
+                    st.input_tab == 0 ? L"GAMEPAD CONTROLLER" : L"KEYBOARD & MOUSE",
+                    st.cfg->enable_xinput, st.pad_connected, true, f_card_hdr);
+    {
+        const float tab_w = 173.0f;
+        const float tab_h = 20.0f;
+        const float tab_y = card_y + 36.0f;
+        const Gdiplus::RectF t0(card_x3 + 18.0f, tab_y, tab_w, tab_h);
+        const Gdiplus::RectF t1(card_x3 + 18.0f + tab_w + 10.0f, tab_y, tab_w, tab_h);
+        st.zones.push_back({HZ_TAB_GAMEPAD, t0});
+        st.zones.push_back({HZ_TAB_KBMOUSE, t1});
+        auto draw_tab = [&](const Gdiplus::RectF& rc, bool active, bool hov, const wchar_t* text) {
+            Gdiplus::GraphicsPath tp;
+            add_chamfer_rect(tp, rc, 4.0f, 0.0f, 4.0f, 0.0f);
+            Gdiplus::SolidBrush tbg(active ? Gdiplus::Color(235, 10, 56, 76) : (hov ? Gdiplus::Color(220, 22, 34, 48) : Gdiplus::Color(200, 11, 16, 24)));
+            g.FillPath(&tbg, &tp);
+            Gdiplus::Pen tpen(active ? Gdiplus::Color(255, 0, 229, 255) : Gdiplus::Color(160, 58, 78, 98), active ? 1.4f : 1.0f);
+            g.DrawPath(&tpen, &tp);
+            g.DrawString(text, -1, &f_tiny, rc, &csf, active ? &cyan_br : &muted_br);
+        };
+        draw_tab(t0, st.input_tab == 0, st.hover_id == HZ_TAB_GAMEPAD, L"[ GAMEPAD ]");
+        draw_tab(t1, st.input_tab == 1, st.hover_id == HZ_TAB_KBMOUSE, L"[ KB & MOUSE ]");
+    }
+    if (st.input_tab == 0) {
     g.DrawString(L"Preset (A-D)", -1, &f_lbl,
-                 Gdiplus::RectF(card_x3 + 18.0f, card_y + 44.0f, 110.0f, 26.0f), &lsf, &white_br);
+                 Gdiplus::RectF(card_x3 + 18.0f, card_y + 60.0f, 110.0f, 24.0f), &lsf, &white_br);
 
     for (int i = 0; i < 4; ++i) {
         HitZoneId pid = static_cast<HitZoneId>(HZ_PRESET_A + i);
-        Gdiplus::RectF prc(card_x3 + card_w - 18.0f - static_cast<float>(4 - i) * 36.0f + 4.0f, card_y + 44.0f, 32.0f, 26.0f);
+        Gdiplus::RectF prc(card_x3 + card_w - 18.0f - static_cast<float>(4 - i) * 36.0f + 4.0f, card_y + 60.0f, 32.0f, 24.0f);
         st.zones.push_back({pid, prc});
         bool active = (st.cfg->control_scheme_preset == i);
         bool hov = (st.hover_id == pid);
@@ -1182,7 +1258,7 @@ static void render_launcher_to_graphics(Gdiplus::Graphics& g, int width, int hei
         g.DrawString(lbl, 1, &f_btn, prc, &csf, active ? &cyan_br : &white_br);
     }
 
-    draw_xbox_wireframe(g, st, card_x3 + 18.0f, card_y + 74.0f, card_w - 36.0f, 144.0f, f_tiny, f_tiny);
+    draw_xbox_wireframe(g, st, card_x3 + 18.0f, card_y + 88.0f, card_w - 36.0f, 130.0f, f_tiny, f_tiny);
 
     // Custom Interactive Button Remapping Grid (click to pick or capture on controller)
     g.DrawString(L"CUSTOM BUTTON REMAP (CLICK TO BIND / R-CLICK CAPTURE):", -1, &f_tiny,
@@ -1222,6 +1298,56 @@ static void render_launcher_to_graphics(Gdiplus::Graphics& g, int width, int hei
     else vib_lbl << vib_pct << L"%";
     draw_cyber_slider(g, st, HZ_SLIDER_RUMBLE, card_x3 + 18.0f, card_y + 394.0f, card_w - 36.0f,
                       L"Dual-Motor Haptic Rumble", vib_norm, vib_lbl.str(), true, f_lbl, f_mono);
+    } else {
+        g.DrawString(L"CLICK ANY KEY SLOT TO REBIND (ESC TO CANCEL):", -1, &f_tiny,
+                     Gdiplus::PointF(card_x3 + 18.0f, card_y + 62.0f), &muted_br);
+        const float col0_x = card_x3 + 18.0f;
+        const float col1_x = card_x3 + 200.0f;
+        const float bw = 174.0f;
+        const float bh = 20.0f;
+        const float by0 = card_y + 78.0f;
+        const float step = 22.0f;
+        auto kb_lbl = [](int vk) { return utf8_to_wide(RuntimeConfig::vk_code_label(vk)); };
+        draw_bind_slot(g, st, HZ_KB_MOVE_UP,    col0_x, by0 + 0*step, bw, bh, L"Move Up",      kb_lbl(st.cfg->kb_move_up),    false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_CAM_UP,     col1_x, by0 + 0*step, bw, bh, L"Cam Up",       kb_lbl(st.cfg->kb_cam_up),     false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_MOVE_DOWN,  col0_x, by0 + 1*step, bw, bh, L"Move Down",    kb_lbl(st.cfg->kb_move_down),  false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_CAM_DOWN,   col1_x, by0 + 1*step, bw, bh, L"Cam Down",     kb_lbl(st.cfg->kb_cam_down),   false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_MOVE_LEFT,  col0_x, by0 + 2*step, bw, bh, L"Move Left",    kb_lbl(st.cfg->kb_move_left),  false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_CAM_LEFT,   col1_x, by0 + 2*step, bw, bh, L"Cam Left",     kb_lbl(st.cfg->kb_cam_left),   false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_MOVE_RIGHT, col0_x, by0 + 3*step, bw, bh, L"Move Right",   kb_lbl(st.cfg->kb_move_right), false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_CAM_RIGHT,  col1_x, by0 + 3*step, bw, bh, L"Cam Right",    kb_lbl(st.cfg->kb_cam_right),  false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_BTN_A,      col0_x, by0 + 4*step, bw, bh, L"A (Shoot)",    kb_lbl(st.cfg->kb_btn_a),      false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_BTN_L,      col1_x, by0 + 4*step, bw, bh, L"L (Lock-On)",  kb_lbl(st.cfg->kb_btn_l),      false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_BTN_B,      col0_x, by0 + 5*step, bw, bh, L"B (Guard)",    kb_lbl(st.cfg->kb_btn_b),      false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_BTN_R,      col1_x, by0 + 5*step, bw, bh, L"R (Boost)",    kb_lbl(st.cfg->kb_btn_r),      false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_BTN_X,      col0_x, by0 + 6*step, bw, bh, L"X (Energy)",   kb_lbl(st.cfg->kb_btn_x),      false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_BTN_Z,      col1_x, by0 + 6*step, bw, bh, L"Z (Menu/Map)", kb_lbl(st.cfg->kb_btn_z),      false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_BTN_Y,      col0_x, by0 + 7*step, bw, bh, L"Y (Dodge)",    kb_lbl(st.cfg->kb_btn_y),      false, f_tiny);
+        draw_bind_slot(g, st, HZ_KB_BTN_START,  col1_x, by0 + 7*step, bw, bh, L"START (Pause)",kb_lbl(st.cfg->kb_btn_start),  false, f_tiny);
+
+        Gdiplus::RectF rst_rc(col0_x, by0 + 8*step + 4.0f, card_w - 36.0f, 22.0f);
+        st.zones.push_back({HZ_KB_RESET_DEFAULTS, rst_rc});
+        bool rhov = (st.hover_id == HZ_KB_RESET_DEFAULTS);
+        Gdiplus::GraphicsPath rp;
+        add_chamfer_rect(rp, rst_rc, 4.0f, 0.0f, 4.0f, 0.0f);
+        Gdiplus::SolidBrush rbg(rhov ? Gdiplus::Color(235, 36, 48, 66) : Gdiplus::Color(215, 16, 22, 34));
+        g.FillPath(&rbg, &rp);
+        Gdiplus::Pen rpen(rhov ? Gdiplus::Color(255, 0, 229, 255) : Gdiplus::Color(180, 74, 96, 120), 1.1f);
+        g.DrawPath(&rpen, &rp);
+        g.DrawString(L"RESET KEYBOARD DEFAULTS (WASD / IJKL / ZXCV)", -1, &f_tiny, rst_rc, &csf, rhov ? &cyan_br : &white_br);
+
+        draw_cyber_switch_row(g, st, HZ_SW_MOUSE_ENABLE, col0_x, card_y + 290.0f, card_w - 36.0f,
+                              L"Mouse Look & Fire (LMB=Shoot, RMB=Guard)", st.cfg->enable_mouse_controls, false, f_lbl, f_tiny);
+        draw_cyber_switch_row(g, st, HZ_SW_MOUSE_INVERT_Y, col0_x, card_y + 332.0f, card_w - 36.0f,
+                              L"Invert Mouse Y-Axis", st.cfg->mouse_invert_y, false, f_lbl, f_tiny);
+
+        float ms_norm = (st.cfg->mouse_sensitivity - 0.25f) / 2.75f;
+        ms_norm = (std::max)(0.0f, (std::min)(1.0f, ms_norm));
+        std::wostringstream ms_lbl;
+        ms_lbl << std::fixed << std::setprecision(2) << st.cfg->mouse_sensitivity << L"x";
+        draw_cyber_slider(g, st, HZ_SLIDER_MOUSE_SENS, col0_x, card_y + 378.0f, card_w - 36.0f,
+                          L"Mouse Camera Sensitivity", ms_norm, ms_lbl.str(), false, f_lbl, f_mono);
+    }
 
     // 5. Bottom Diagnostic HUD & Primary Action Bar (y = 628..696)
     Gdiplus::RectF diag_rc(24.0f, 628.0f, 788.0f, 68.0f);
@@ -1282,6 +1408,8 @@ static void populate_dropdown_choices(HitZoneId id, const RuntimeConfig& cfg,
     if (id == HZ_DD_RESOLUTION) {
         out_choices = {
             {L"3840x2160 4K (6x EFB)", 0},
+            {L"3840x2160 4K (3x EFB)", 7},
+            {L"3840x2160 4K (1x Native EFB)", 8},
             {L"2560x1440 QHD (4x EFB)", 1},
             {L"1920x1080 FHD (3x EFB)", 2},
             {L"1280x720 HD (2x EFB)", 3},
@@ -1289,14 +1417,17 @@ static void populate_dropdown_choices(HitZoneId id, const RuntimeConfig& cfg,
             {L"1280x720 HD (1x Native EFB - iGPU)", 5},
             {L"640x480 480p (1x Native EFB - Fastest)", 6}
         };
-        if (cfg.internal_scale_factor <= 1u) {
-            if (cfg.render_width >= 1920u) out_selected_idx = 4;
-            else if (cfg.render_width >= 1280u) out_selected_idx = 5;
-            else out_selected_idx = 6;
-        } else if (cfg.render_width >= 3840u && cfg.internal_scale_factor >= 6u) out_selected_idx = 0;
-        else if (cfg.render_width >= 2560u && cfg.internal_scale_factor >= 4u) out_selected_idx = 1;
-        else if (cfg.render_width >= 1920u && cfg.internal_scale_factor >= 3u) out_selected_idx = 2;
-        else out_selected_idx = 3;
+        if (cfg.render_width >= 3840u) {
+            if (cfg.internal_scale_factor >= 6u) out_selected_idx = 0;
+            else if (cfg.internal_scale_factor >= 3u) out_selected_idx = 1;
+            else out_selected_idx = 2;
+        } else if (cfg.internal_scale_factor <= 1u) {
+            if (cfg.render_width >= 1920u) out_selected_idx = 6;
+            else if (cfg.render_width >= 1280u) out_selected_idx = 7;
+            else out_selected_idx = 8;
+        } else if (cfg.render_width >= 2560u && cfg.internal_scale_factor >= 4u) out_selected_idx = 3;
+        else if (cfg.render_width >= 1920u && cfg.internal_scale_factor >= 3u) out_selected_idx = 4;
+        else out_selected_idx = 5;
     } else if (id == HZ_DD_DISPLAY_MODE) {
         out_choices = {
             {L"Borderless Fullscreen", static_cast<int>(WindowMode::BorderlessFullscreen)},
@@ -1350,6 +1481,7 @@ static void populate_dropdown_choices(HitZoneId id, const RuntimeConfig& cfg,
     } else if (id == HZ_DD_LANGUAGE) {
         out_choices = {
             {L"\u7B80\u4F53\u4E2D\u6587 (Simplified Chinese)", static_cast<int>(GameLanguage::SimplifiedChinese)},
+            {L"\u7E41\u9AD4\u4E2D\u6587 (Traditional Chinese)", static_cast<int>(GameLanguage::TraditionalChinese)},
             {L"English (US Default)", static_cast<int>(GameLanguage::English)},
             {L"\u65E5\u672C\u8A9E (Japanese)", static_cast<int>(GameLanguage::Japanese)},
             {L"Fran\u00E7ais (/id/fra)", static_cast<int>(GameLanguage::French)},
@@ -1409,6 +1541,8 @@ static void apply_dropdown_choice(HitZoneId id, int val, LauncherUiState& st) {
     RuntimeConfig& cfg = *st.cfg;
     if (id == HZ_DD_RESOLUTION) {
         if (val == 0)      { cfg.render_width = 3840; cfg.render_height = 2160; cfg.internal_scale_factor = 6; }
+        else if (val == 7) { cfg.render_width = 3840; cfg.render_height = 2160; cfg.internal_scale_factor = 3; }
+        else if (val == 8) { cfg.render_width = 3840; cfg.render_height = 2160; cfg.internal_scale_factor = 1; }
         else if (val == 1) { cfg.render_width = 2560; cfg.render_height = 1440; cfg.internal_scale_factor = 4; }
         else if (val == 2) { cfg.render_width = 1920; cfg.render_height = 1080; cfg.internal_scale_factor = 3; }
         else if (val == 3) { cfg.render_width = 1280; cfg.render_height = 720;  cfg.internal_scale_factor = 2; }
@@ -1472,6 +1606,8 @@ static void update_slider_from_x(LauncherUiState& st, HitZoneId id, float mx) {
             st.cfg->enable_vibration = (t >= 0.02f);
         } else if (id == HZ_SLIDER_BRIGHTNESS) {
             st.cfg->brightness = 0.50f + t * 1.50f;
+        } else if (id == HZ_SLIDER_MOUSE_SENS) {
+            st.cfg->mouse_sensitivity = std::round((0.25f + t * 2.75f) * 20.0f) / 20.0f;
         }
         break;
     }
@@ -1490,13 +1626,17 @@ static void show_cyber_dropdown_menu(HWND hwnd, LauncherUiState& st, HitZoneId i
 
     st.active_menu_labels.clear();
     HMENU hMenu = CreatePopupMenu();
+    if (!hMenu) return;
     for (size_t i = 0; i < choices.size(); ++i) {
         st.active_menu_labels.push_back(choices[i].label);
         UINT flags = MF_OWNERDRAW | ((static_cast<int>(i) == selected_idx) ? MF_CHECKED : 0u);
         AppendMenuW(hMenu, flags, 5000u + static_cast<UINT_PTR>(i), choices[i].label.c_str());
     }
 
-    POINT pt{static_cast<LONG>(anchor.X), static_cast<LONG>(anchor.GetBottom())};
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    POINT pt{static_cast<LONG>(anchor.X * client.right / kClientW),
+             static_cast<LONG>(anchor.GetBottom() * client.bottom / kClientH)};
     ClientToScreen(hwnd, &pt);
     UINT cmd = TrackPopupMenuEx(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, hwnd, nullptr);
     DestroyMenu(hMenu);
@@ -1504,6 +1644,15 @@ static void show_cyber_dropdown_menu(HWND hwnd, LauncherUiState& st, HitZoneId i
         apply_dropdown_choice(id, choices[cmd - 5000u].value, st);
         InvalidateRect(hwnd, nullptr, FALSE);
     }
+}
+
+static Gdiplus::PointF launcher_mouse_position(HWND hwnd, LPARAM lParam) {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const float width = static_cast<float>((std::max)(1L, client.right));
+    const float height = static_cast<float>((std::max)(1L, client.bottom));
+    return {static_cast<short>(LOWORD(lParam)) * kClientW / width,
+            static_cast<short>(HIWORD(lParam)) * kClientH / height};
 }
 
 static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1517,7 +1666,10 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             st->hwnd = hwnd;
 
             st->edit_bg_brush = CreateSolidBrush(RGB(13, 20, 30));
-            st->edit_font = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            const int edit_height = (std::max)(1, MulDiv(15, client.bottom, kClientH));
+            st->edit_font = CreateFontW(edit_height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                         CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
             std::wstring iso_w = utf8_to_wide(st->cfg->iso_path);
@@ -1526,11 +1678,20 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                            116, 131, 680, 18, hwnd,
                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_ISO_PATH)), cs->hInstance, nullptr);
             SendMessageW(st->edit_iso, WM_SETFONT, reinterpret_cast<WPARAM>(st->edit_font), TRUE);
-            st->live_edit_control = true;
+            st->live_edit_control = st->edit_iso != nullptr;
 
             SetTimer(hwnd, kTimerTelemetryId, 33, nullptr);
             return 0;
         }
+
+        case WM_SIZE:
+            if (st && st->edit_iso && wParam != SIZE_MINIMIZED) {
+                const int width = LOWORD(lParam);
+                const int height = HIWORD(lParam);
+                MoveWindow(st->edit_iso, MulDiv(116, width, kClientW), MulDiv(131, height, kClientH),
+                           MulDiv(680, width, kClientW), MulDiv(18, height, kClientH), TRUE);
+            }
+            return 0;
 
         case WM_CTLCOLOREDIT: {
             if (st && reinterpret_cast<HWND>(lParam) == st->edit_iso) {
@@ -1636,18 +1797,28 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         }
 
         case WM_KEYDOWN: {
-            if (st && wParam == VK_ESCAPE && st->listening_zone != HZ_NONE) {
-                st->listening_zone = HZ_NONE;
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
+            if (st && st->listening_zone != HZ_NONE) {
+                if (wParam == VK_ESCAPE) {
+                    st->listening_zone = HZ_NONE;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (st->listening_zone >= HZ_KB_MOVE_UP && st->listening_zone <= HZ_KB_BTN_START) {
+                    if (int* ptr = config_kb_ptr_for_zone(*st->cfg, st->listening_zone)) {
+                        *ptr = static_cast<int>(wParam & 0xFF);
+                        save_launcher_state(*st);
+                    }
+                    st->listening_zone = HZ_NONE;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
             }
             break;
         }
 
         case WM_RBUTTONDOWN: {
             if (!st) break;
-            float mx = static_cast<float>(static_cast<short>(LOWORD(lParam)));
-            float my = static_cast<float>(static_cast<short>(HIWORD(lParam)));
+            const auto [mx, my] = launcher_mouse_position(hwnd, lParam);
             HitZoneId h = hit_test_zones(*st, mx, my);
             if (h >= HZ_BIND_A && h <= HZ_BIND_START) {
                 st->listening_zone = h;
@@ -1662,8 +1833,7 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
         case WM_MOUSEMOVE: {
             if (!st) break;
-            float mx = static_cast<float>(static_cast<short>(LOWORD(lParam)));
-            float my = static_cast<float>(static_cast<short>(HIWORD(lParam)));
+            const auto [mx, my] = launcher_mouse_position(hwnd, lParam);
             if (st->dragging_slider != HZ_NONE) {
                 update_slider_from_x(*st, st->dragging_slider, mx);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -1680,10 +1850,9 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
         case WM_LBUTTONDOWN: {
             if (!st) break;
-            float mx = static_cast<float>(static_cast<short>(LOWORD(lParam)));
-            float my = static_cast<float>(static_cast<short>(HIWORD(lParam)));
+            const auto [mx, my] = launcher_mouse_position(hwnd, lParam);
             HitZoneId h = hit_test_zones(*st, mx, my);
-            if (h == HZ_SLIDER_DEADZONE || h == HZ_SLIDER_RUMBLE || h == HZ_SLIDER_BRIGHTNESS) {
+            if (h == HZ_SLIDER_DEADZONE || h == HZ_SLIDER_RUMBLE || h == HZ_SLIDER_BRIGHTNESS || h == HZ_SLIDER_MOUSE_SENS) {
                 st->dragging_slider = h;
                 SetCapture(hwnd);
                 update_slider_from_x(*st, h, mx);
@@ -1693,10 +1862,10 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 OPENFILENAMEW ofn{};
                 ofn.lStructSize = sizeof(ofn);
                 ofn.hwndOwner = hwnd;
-                ofn.lpstrFilter = L"GameCube ISO/GCM/DOL (*.iso;*.gcm;*.dol)\0*.iso;*.gcm;*.dol\0All Files (*.*)\0*.*\0";
+                ofn.lpstrFilter = L"GameCube ISO/GCM (*.iso;*.gcm)\0*.iso;*.gcm\0All Files (*.*)\0*.*\0";
                 ofn.lpstrFile = file_buf;
                 ofn.nMaxFile = MAX_PATH * 2;
-                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
                 if (GetOpenFileNameW(&ofn)) {
                     SetWindowTextW(st->edit_iso, file_buf);
                     save_launcher_state(*st);
@@ -1708,6 +1877,31 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 st->listening_zone = HZ_NONE;
                 show_cyber_dropdown_menu(hwnd, *st, h);
                 save_launcher_state(*st);
+            } else if (h == HZ_TAB_GAMEPAD) {
+                st->input_tab = 0;
+                st->listening_zone = HZ_NONE;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (h == HZ_TAB_KBMOUSE) {
+                st->input_tab = 1;
+                st->listening_zone = HZ_NONE;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (h >= HZ_KB_MOVE_UP && h <= HZ_KB_BTN_START) {
+                st->listening_zone = h;
+                SetFocus(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (h == HZ_KB_RESET_DEFAULTS) {
+                st->cfg->reset_keyboard_defaults();
+                st->listening_zone = HZ_NONE;
+                save_launcher_state(*st);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (h == HZ_SW_MOUSE_ENABLE) {
+                st->cfg->enable_mouse_controls = !st->cfg->enable_mouse_controls;
+                save_launcher_state(*st);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (h == HZ_SW_MOUSE_INVERT_Y) {
+                st->cfg->mouse_invert_y = !st->cfg->mouse_invert_y;
+                save_launcher_state(*st);
+                InvalidateRect(hwnd, nullptr, FALSE);
             } else if (h == HZ_SW_VSYNC) {
                 st->cfg->vsync = !st->cfg->vsync;
                 save_launcher_state(*st);
@@ -1769,6 +1963,14 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
             return 0;
         }
 
+        case WM_CAPTURECHANGED:
+            if (st && st->dragging_slider != HZ_NONE) {
+                st->dragging_slider = HZ_NONE;
+                save_launcher_state(*st);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+
         case WM_PAINT: {
             if (!st) break;
             PAINTSTRUCT ps{};
@@ -1806,7 +2008,6 @@ static LRESULT CALLBACK CyberLauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                 if (st->edit_font) { DeleteObject(st->edit_font); st->edit_font = nullptr; }
                 st->closed = true;
             }
-            PostQuitMessage(0);
             return 0;
 
         default:
@@ -1902,7 +2103,6 @@ bool CyberLauncherUI::run_modal_launcher_window(const std::string& iso_mount_sum
         Gdiplus::Bitmap bmp_icon(crest_path.c_str());
         bmp_icon.GetHICON(&app_icon);
     }
-    wc.hIcon = app_icon;
     RegisterClassExW(&wc);
 
     DWORD dwStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -1913,22 +2113,44 @@ bool CyberLauncherUI::run_modal_launcher_window(const std::string& iso_mount_sum
     int win_h = wr.bottom - wr.top;
 
     RECT wa{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0)) {
+        const int nonclient_w = win_w - kClientW;
+        const int nonclient_h = win_h - kClientH;
+        const float scale = (std::min)({1.0f,
+            static_cast<float>(wa.right - wa.left - nonclient_w) / kClientW,
+            static_cast<float>(wa.bottom - wa.top - nonclient_h) / kClientH});
+        if (scale > 0.0f && scale < 1.0f) {
+            win_w = static_cast<int>(kClientW * scale) + nonclient_w;
+            win_h = static_cast<int>(kClientH * scale) + nonclient_h;
+        }
+    } else {
+        wa.right = win_w;
+        wa.bottom = win_h;
+    }
     int pos_x = wa.left + ((wa.right - wa.left) - win_w) / 2;
     int pos_y = wa.top + ((wa.bottom - wa.top) - win_h) / 2;
 
     HWND hwnd = CreateWindowExW(
-        dwExStyle, kClassName, L"P.N.03 // GPNE08 WINDOWS x64 HD LAUNCHER",
+        dwExStyle, kClassName, L"P.N.03 // GPNE08 WINDOWS x64 HD LAUNCHER v2.5",
         dwStyle | WS_VISIBLE, pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, hInst, &state);
-    if (!hwnd) return true;
+    if (!hwnd) {
+        if (app_icon) DestroyIcon(app_icon);
+        PN03_LOG(LogLevel::Error, "LAUNCHER", "Could not create the launcher window.");
+        return false;
+    }
+    if (app_icon) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(app_icon));
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app_icon));
+    }
 
     enable_dark_titlebar(hwnd);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    BOOL message_result = 1;
+    while (!state.closed && (message_result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (state.edit_iso && msg.hwnd == state.edit_iso && msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
             SetFocus(hwnd);
             continue;
@@ -1937,9 +2159,8 @@ bool CyberLauncherUI::run_modal_launcher_window(const std::string& iso_mount_sum
         DispatchMessageW(&msg);
     }
 
-    // Drain any residual WM_QUIT so the subsequent D3D11 game loop never exits prematurely on Frame 0
-    MSG quit_msg{};
-    while (PeekMessageW(&quit_msg, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
+    if (!state.closed) DestroyWindow(hwnd);
+    if (message_result == 0) PostQuitMessage(static_cast<int>(msg.wParam));
 
     if (app_icon) DestroyIcon(app_icon);
     return state.launched;

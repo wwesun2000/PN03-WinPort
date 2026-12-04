@@ -31,6 +31,7 @@ public:
     bool initialize_audio_device();
     void shutdown_audio_device();
     void reset_state();
+    void stop_all_voices_and_streams(Memory& mem);
     void set_config(const RuntimeConfig& cfg);
     const RuntimeConfig& config() const { return cfg_; }
 
@@ -58,17 +59,23 @@ public:
 
     // Diagnostics & unit-test state queries
     size_t   active_voice_count() const;
-    bool     is_dma_enabled() const { return dma_enabled_; }
-    uint32_t ai_dma_addr() const { return ai_dma_addr_; }
-    uint32_t ai_dma_len() const { return ai_dma_len_; }
-    uint32_t ax_user_callback() const { return ax_user_callback_; }
-    uint32_t ai_dma_callback() const { return ai_dma_callback_; }
-    uint32_t dsp_sample_rate() const { return dsp_sample_rate_; }
-    uint32_t ax_callback_invocations() const { return ax_callback_invocations_; }
-    uint64_t total_mixed_frames() const { return total_mixed_frames_; }
-    bool     has_xaudio_output() const { return xaudio_ready_; }
+    uint64_t ai_dma_callback_invocations() const { std::lock_guard lock(mtx_); return ai_dma_callback_invocations_; }
+    static constexpr uint32_t normalize_gc_ram_vaddr(uint32_t addr) noexcept {
+        if (addr < 0x01800000u) return addr | 0x80000000u;
+        if (addr >= 0xC0000000u && addr < 0xC1800000u) return (addr & 0x01FFFFFFu) | 0x80000000u;
+        return addr;
+    }
+    bool     is_dma_enabled() const { std::lock_guard lock(mtx_); return dma_enabled_; }
+    uint32_t ai_dma_addr() const { std::lock_guard lock(mtx_); return ai_dma_addr_; }
+    uint32_t ai_dma_len() const { std::lock_guard lock(mtx_); return ai_dma_len_; }
+    uint32_t ax_user_callback() const { std::lock_guard lock(mtx_); return ax_user_callback_; }
+    uint32_t ai_dma_callback() const { std::lock_guard lock(mtx_); return ai_dma_callback_; }
+    uint32_t dsp_sample_rate() const { std::lock_guard lock(mtx_); return dsp_sample_rate_; }
+    uint32_t ax_callback_invocations() const { std::lock_guard lock(mtx_); return ax_callback_invocations_; }
+    uint64_t total_mixed_frames() const { std::lock_guard lock(mtx_); return total_mixed_frames_; }
+    bool     has_xaudio_output() const { std::lock_guard lock(mtx_); return xaudio_ready_; }
     size_t   queued_xaudio_buffers() const;
-    uint64_t dropped_xaudio_buffers() const { return dropped_xaudio_buffers_; }
+    uint64_t dropped_xaudio_buffers() const { std::lock_guard lock(mtx_); return dropped_xaudio_buffers_; }
     const std::vector<uint8_t>& aram_bytes() const { return aram_; }
 
 private:
@@ -89,7 +96,9 @@ private:
 
     void submit_xaudio2_pcm(const int16_t* stereo_pcm, size_t num_frames);
     void mix_voices_locked(const Memory& mem, std::vector<int32_t>& accum_lr, size_t num_samples, size_t& out_active_count);
-    void mix_ai_dma_locked(const Memory& mem, std::vector<int32_t>& accum_lr, size_t num_samples);
+    void mix_ai_dma_locked(const Memory& mem, int32_t* accum_lr, size_t num_samples);
+    bool complete_ai_dma_block_locked();
+    void invoke_ai_dma_callback(uint32_t callback, PPCContext& ctx, Memory& mem);
     void invoke_ppc_callback(uint32_t cb_vaddr, PPCContext& ctx, Memory& mem);
 
     RuntimeConfig cfg_;
@@ -101,6 +110,9 @@ private:
     uint32_t ai_dma_addr_        = 0;
     uint32_t ai_dma_len_         = 0;
     uint32_t ai_dma_read_off_    = 0;
+    uint32_t ai_next_dma_addr_   = 0;
+    uint32_t ai_next_dma_len_    = 0;
+    bool     ai_has_next_dma_    = false;
     uint32_t ai_dma_callback_    = 0;
     uint32_t ai_stream_callback_ = 0;
     uint32_t dsp_sample_rate_    = kDefaultSampleRate;
@@ -126,9 +138,9 @@ private:
     uint32_t ax_max_dsp_cycles_       = 0;
     uint32_t ax_sample_accum_         = 0;
     uint32_t ax_callback_invocations_ = 0;
+    uint64_t ai_dma_callback_invocations_ = 0;
     uint64_t total_mixed_frames_      = 0;
     size_t   last_active_voices_      = 0;
-    bool     in_callback_             = false;
 
     // 16 MB emulated GameCube ARAM + per-voice playback state
     std::vector<uint8_t> aram_;
@@ -144,5 +156,9 @@ private:
 using AudioAXHLE = AudioAXInterface;
 
 AudioAXInterface& global_audio_ax_interface();
+
+// Synchronously pumps THP audio decode (ThpAudioDecode @ 0x800D6F98) when ReadedBufferQueue
+// and FreeAudioBufferQueue are ready, avoiding blocking OSMessageQueue / coop-thread deadlocks.
+void pump_thp_audio_decode_if_ready(PPCContext& ctx, Memory& mem);
 
 } // namespace pn03

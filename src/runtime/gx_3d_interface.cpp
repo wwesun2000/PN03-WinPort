@@ -1,4 +1,6 @@
 #include "pn03_gx_3d_interface.hpp"
+#include "pn03_audio_ax.hpp"
+#include "pn03_runtime.hpp"
 #include "pn03_symbols.hpp"
 #include <algorithm>
 #include <bit>
@@ -10,6 +12,12 @@
 #endif
 
 namespace pn03 {
+
+static constexpr uint32_t kThpControl = 0x800D6364u;
+
+namespace recomp {
+RecompFuncPtr lookup_recompiled_function(uint32_t vaddr);
+}
 
 static inline uint16_t read_be16_unaligned(const uint8_t* p) noexcept {
     uint16_t v = 0;
@@ -97,6 +105,24 @@ uint32_t resolve_vi_wait_cadence(const Memory& mem) {
     return (std::clamp)(wait_cnt, 1u, 4u);
 }
 
+void GX3DInterface::service_thp_retrace(PPCContext& ctx, Memory& mem) const {
+    if (vi_post_cb_vaddr_ != kThpControl || last_thp_service_retrace_ == vi_retrace_count_) return;
+    last_thp_service_retrace_ = vi_retrace_count_;
+
+    step_ready_coop_threads(ctx, mem);
+    // ThpControl advances the movie clock and enables thpMixAudio once playback is ready.
+    PPCContext callback_ctx = ctx;
+    callback_ctx.r[3] = current_vi_retrace_count();
+    callback_ctx.lr = 0u;
+    callback_ctx.call_indirect(kThpControl, mem);
+}
+
+size_t GX3DInterface::consume_vi_wait_audio_samples(size_t budget) noexcept {
+    const size_t consumed = (std::min)(vi_wait_audio_samples_, budget);
+    vi_wait_audio_samples_ -= consumed;
+    return budget - consumed;
+}
+
 static void fifo_cb_u8(void* user, uint8_t val) {
     static_cast<GX3DInterface*>(user)->on_fifo_write_u8(val);
 }
@@ -173,6 +199,7 @@ void GX3DInterface::submit_overlay_text(float x, float y, float scale, uint32_t 
 }
 
 void GX3DInterface::apply_aspect_ratio_to_projection() {
+    guest_proj_x_scale_ = proj_mtx_[0][0];
     if (proj_type_ != 0u) return; // Keep orthographic (UI/2D) projections unstretched
     if (cfg_.aspect_ratio == AspectRatioMode::Original_4_3) return;
     const float tgt_aspect = resolve_target_aspect_ratio(cfg_.aspect_ratio);
@@ -537,10 +564,11 @@ GXVertex GX3DInterface::decode_one_vertex_from_stream(
                 else if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) arr_stride = 4;
                 else arr_stride = 8;
             }
-            uint32_t elem_vaddr = arr_base + idx * arr_stride;
+            const uint32_t byte_off = idx * arr_stride;
+            const uint32_t elem_vaddr = arr_base + byte_off;
             uint32_t elem_size = attr_byte_size(attr, vat[attr]);
             if (elem_size == 0) elem_size = 4u;
-            if (mem && mem->is_valid_range(elem_vaddr, elem_size)) {
+            if (mem && arr_base != 0u && elem_vaddr >= arr_base && mem->is_valid_range(elem_vaddr, elem_size)) {
                 src_ptr = mem->raw_ptr(elem_vaddr);
                 local_off = 0;
                 off_ptr = &local_off;
@@ -647,7 +675,9 @@ static inline size_t expected_index_count(GXPrimitive prim, size_t n) noexcept {
     if (prim == GX_TRIANGLES) return (n / 3u) * 3u;
     if (prim == GX_TRIANGLESTRIP || prim == GX_TRIANGLEFAN) return (n >= 3u) ? (n - 2u) * 3u : 0u;
     if (prim == GX_QUADS) return (n / 4u) * 6u;
-    if (prim == GX_LINES || prim == GX_LINESTRIP) return (n >= 2u) ? (n - 1u) * 3u : 0u;
+    if (prim == GX_LINES) return (n / 2u) * 6u;
+    if (prim == GX_LINESTRIP) return (n >= 2u) ? (n - 1u) * 6u : 0u;
+    if (prim == GX_POINTS) return n * 6u;
     return 0u;
 }
 
@@ -671,7 +701,8 @@ static PN03_FORCEINLINE const uint8_t* resolve_dl_attr_ptr(
         return (byte_off <= max_byte_off) ? (arr_ptr + byte_off) : nullptr;
     }
     const uint32_t elem_vaddr = arr_base + byte_off;
-    return mem.is_valid_range(elem_vaddr, elem_size) ? mem.raw_ptr(elem_vaddr) : nullptr;
+    return arr_base != 0u && elem_vaddr >= arr_base && mem.is_valid_range(elem_vaddr, elem_size)
+        ? mem.raw_ptr(elem_vaddr) : nullptr;
 }
 
 } // namespace
@@ -1454,11 +1485,55 @@ void GX3DInterface::append_primitive_indices(uint32_t base_idx, size_t n) {
             out += 6;
         }
     } else if (active_prim_ == GX_LINES || active_prim_ == GX_LINESTRIP) {
-        for (size_t i = 0; i + 1 < n; ++i) {
-            out[0] = base_idx + static_cast<uint32_t>(i);
-            out[1] = base_idx + static_cast<uint32_t>(i + 1);
-            out[2] = base_idx + static_cast<uint32_t>(i + 1);
-            out += 3;
+        // BUG-07 fix: Expand GX_LINES / GX_LINESTRIP into non-degenerate 2-triangle ribbon quads
+        // with depth-scaled perspective thickness so lock-on reticles and thin HUD/world lines
+        // rasterize reliably on both Vulkan and D3D11 (never back-face culled).
+        const size_t step = (active_prim_ == GX_LINES) ? 2u : 1u;
+        batch_state_dirty_ = true;
+        for (size_t i = 0; i + 1 < n; i += step) {
+            const GXVertex v0 = vertex_buffer_[base_idx + static_cast<uint32_t>(i)];
+            const GXVertex v1 = vertex_buffer_[base_idx + static_cast<uint32_t>(i + 1)];
+            const float z_dist = (std::max)(1.0f, 0.5f * (std::fabs(v0.pos[2]) + std::fabs(v1.pos[2])));
+            const float half_w = (proj_type_ == 1u) ? 1.5f : (std::max)(0.02f, z_dist * 0.0045f);
+            float dx = v1.pos[0] - v0.pos[0];
+            float dy = v1.pos[1] - v0.pos[1];
+            float len = std::sqrt(dx * dx + dy * dy);
+            float nx = 0.0f, ny = half_w;
+            if (len > 1e-5f) {
+                nx = (-dy / len) * half_w;
+                ny = ( dx / len) * half_w;
+            }
+            GXVertex q0 = v0; q0.pos[0] -= nx; q0.pos[1] -= ny;
+            GXVertex q1 = v0; q1.pos[0] += nx; q1.pos[1] += ny;
+            GXVertex q2 = v1; q2.pos[0] += nx; q2.pos[1] += ny;
+            GXVertex q3 = v1; q3.pos[0] -= nx; q3.pos[1] -= ny;
+            const uint32_t qb = static_cast<uint32_t>(vertex_buffer_.size());
+            vertex_buffer_.push_back(q0);
+            vertex_buffer_.push_back(q1);
+            vertex_buffer_.push_back(q2);
+            vertex_buffer_.push_back(q3);
+            out[0] = qb + 0u; out[1] = qb + 1u; out[2] = qb + 2u;
+            out[3] = qb + 0u; out[4] = qb + 2u; out[5] = qb + 3u;
+            out += 6;
+        }
+    } else if (active_prim_ == GX_POINTS) {
+        batch_state_dirty_ = true;
+        for (size_t i = 0; i < n; ++i) {
+            const GXVertex v0 = vertex_buffer_[base_idx + static_cast<uint32_t>(i)];
+            const float z_dist = (std::max)(1.0f, std::fabs(v0.pos[2]));
+            const float half_s = (proj_type_ == 1u) ? 2.0f : (std::max)(0.03f, z_dist * 0.006f);
+            GXVertex q0 = v0; q0.pos[0] -= half_s; q0.pos[1] -= half_s;
+            GXVertex q1 = v0; q1.pos[0] += half_s; q1.pos[1] -= half_s;
+            GXVertex q2 = v0; q2.pos[0] += half_s; q2.pos[1] += half_s;
+            GXVertex q3 = v0; q3.pos[0] -= half_s; q3.pos[1] += half_s;
+            const uint32_t qb = static_cast<uint32_t>(vertex_buffer_.size());
+            vertex_buffer_.push_back(q0);
+            vertex_buffer_.push_back(q1);
+            vertex_buffer_.push_back(q2);
+            vertex_buffer_.push_back(q3);
+            out[0] = qb + 0u; out[1] = qb + 1u; out[2] = qb + 2u;
+            out[3] = qb + 0u; out[4] = qb + 2u; out[5] = qb + 3u;
+            out += 6;
         }
     }
 }
@@ -1471,13 +1546,30 @@ void GX3DInterface::emit_draw_batch(uint32_t first_idx_offset, uint32_t added_in
             return;
         }
     }
-    GXDrawBatch& batch = draw_batches_.emplace_back();
+    GXDrawBatch batch{};
     batch_state_dirty_ = false;
     batch.index_offset = first_idx_offset;
     batch.index_count  = added_indices;
     std::memcpy(batch.proj_mtx, proj_mtx_, sizeof(proj_mtx_));
     batch.proj_type    = proj_type_;
-    std::memcpy(batch.tev_color, tev_colors_[0], sizeof(batch.tev_color));
+    {
+        // Resolve the active TEV color register referenced by stage 0:
+        // GX_TEVPREV=0, GX_TEVREG0(C0)=1, GX_TEVREG1(C1)=2, GX_TEVREG2(C2)=3.
+        const auto& st0 = tev_stages_[0];
+        const float* src_reg = tev_colors_[0];
+        bool matched_reg = false;
+        for (int ci = 0; ci < 4; ++ci) {
+            const uint8_t arg = st0.color_in[ci];
+            if (arg == 2u || arg == 3u) { src_reg = tev_colors_[1]; matched_reg = true; break; }
+            if (arg == 4u || arg == 5u) { src_reg = tev_colors_[2]; matched_reg = true; break; }
+            if (arg == 6u || arg == 7u) { src_reg = tev_colors_[3]; matched_reg = true; break; }
+            if (arg == 14u)             { src_reg = tev_kcolors_[0]; matched_reg = true; break; }
+        }
+        if (!matched_reg && (tev_mode_ == 5u || tev_mode_ == 6u || tev_mode_ == 7u)) {
+            src_reg = tev_colors_[1];
+        }
+        std::memcpy(batch.tev_color, src_reg, sizeof(batch.tev_color));
+    }
     const uint8_t tex_map = tev_stages_[0].tex_map;
     const bool map_valid  = (tex_map < 8u);
     batch.tev_mode     = tev_mode_;
@@ -1504,18 +1596,56 @@ void GX3DInterface::emit_draw_batch(uint32_t first_idx_offset, uint32_t added_in
     batch.blend_type   = blend_type_;
     batch.blend_src    = blend_src_;
     batch.blend_dst    = blend_dst_;
-    batch.cull_mode    = cull_mode_;
+    batch.cull_mode    = (active_prim_ == GX_LINES || active_prim_ == GX_LINESTRIP || active_prim_ == GX_POINTS) ? 0u : cull_mode_;
     std::memcpy(batch.viewport, viewport_, sizeof(viewport_));
-    const int32_t sc_x = static_cast<int32_t>(scissor_[0]) - scissor_offset_[0];
-    const int32_t sc_y = static_cast<int32_t>(scissor_[1]) - scissor_offset_[1];
-    const int32_t sc_r = sc_x + static_cast<int32_t>(scissor_[2]);
-    const int32_t sc_b = sc_y + static_cast<int32_t>(scissor_[3]);
-    const int32_t clamped_x = (sc_x > 0) ? sc_x : 0;
-    const int32_t clamped_y = (sc_y > 0) ? sc_y : 0;
+    const int64_t sc_x = static_cast<int64_t>(scissor_[0]) - scissor_offset_[0];
+    const int64_t sc_y = static_cast<int64_t>(scissor_[1]) - scissor_offset_[1];
+    const int64_t sc_r = sc_x + scissor_[2];
+    const int64_t sc_b = sc_y + scissor_[3];
+    const int64_t clamped_x = std::clamp<int64_t>(sc_x, 0, UINT32_MAX);
+    const int64_t clamped_y = std::clamp<int64_t>(sc_y, 0, UINT32_MAX);
     batch.scissor[0]   = static_cast<uint32_t>(clamped_x);
     batch.scissor[1]   = static_cast<uint32_t>(clamped_y);
-    batch.scissor[2]   = static_cast<uint32_t>((sc_r > clamped_x) ? (sc_r - clamped_x) : 0);
-    batch.scissor[3]   = static_cast<uint32_t>((sc_b > clamped_y) ? (sc_b - clamped_y) : 0);
+    batch.scissor[2]   = static_cast<uint32_t>(std::clamp<int64_t>(sc_r - clamped_x, 0, UINT32_MAX));
+    batch.scissor[3]   = static_cast<uint32_t>(std::clamp<int64_t>(sc_b - clamped_y, 0, UINT32_MAX));
+
+    // BUG-02 fix: Coalesce consecutive draw batches whose resolved GPU state is identical
+    // even if the game redundantly re-issued GXSet* calls between primitives.
+    if (!draw_batches_.empty()) {
+        GXDrawBatch& prev = draw_batches_.back();
+        auto same_tex = [](const GXBoundTexture& a, const GXBoundTexture& b) noexcept {
+            return a.data_vaddr == b.data_vaddr && a.width == b.width && a.height == b.height &&
+                   a.format == b.format && a.wrap_s == b.wrap_s && a.wrap_t == b.wrap_t &&
+                   a.tlut_name == b.tlut_name;
+        };
+        auto same_tlut = [](const GXTlutSlot& a, const GXTlutSlot& b) noexcept {
+            return a.data_vaddr == b.data_vaddr && a.format == b.format && a.num_entries == b.num_entries &&
+                   a.has_snapshot == b.has_snapshot && a.snapshot_hash == b.snapshot_hash;
+        };
+        if (prev.index_offset + prev.index_count == first_idx_offset &&
+            prev.proj_type == batch.proj_type &&
+            prev.tev_mode == batch.tev_mode &&
+            prev.tev_scale == batch.tev_scale &&
+            prev.has_texture == batch.has_texture &&
+            prev.has_stage1_tex == batch.has_stage1_tex &&
+            prev.stage1_op == batch.stage1_op &&
+            prev.z_enable == batch.z_enable &&
+            prev.z_write == batch.z_write &&
+            prev.blend_type == batch.blend_type &&
+            prev.blend_src == batch.blend_src &&
+            prev.blend_dst == batch.blend_dst &&
+            prev.cull_mode == batch.cull_mode &&
+            (!batch.has_texture || (same_tex(prev.texture, batch.texture) && same_tlut(prev.tlut, batch.tlut))) &&
+            (!batch.has_stage1_tex || (same_tex(prev.stage1_texture, batch.stage1_texture) && same_tlut(prev.stage1_tlut, batch.stage1_tlut))) &&
+            std::memcmp(prev.proj_mtx, batch.proj_mtx, sizeof(batch.proj_mtx)) == 0 &&
+            std::memcmp(prev.tev_color, batch.tev_color, sizeof(batch.tev_color)) == 0 &&
+            std::memcmp(prev.viewport, batch.viewport, sizeof(batch.viewport)) == 0 &&
+            std::memcmp(prev.scissor, batch.scissor, sizeof(batch.scissor)) == 0) {
+            prev.index_count += added_indices;
+            return;
+        }
+    }
+    draw_batches_.push_back(batch);
 }
 
 void GX3DInterface::end_primitive() {
@@ -1555,11 +1685,17 @@ static inline void decode_rgb565_u16(uint16_t val, uint8_t out_rgba[4]) {
 }
 
 static inline void decode_tlut_entry(const Memory& mem, const GXTlutSlot& tlut, uint32_t idx, uint8_t out_rgba[4]) {
-    if (tlut.data_vaddr < kGcRamBase || !mem.is_valid_range(tlut.data_vaddr + idx * 2u, 2)) {
+    uint16_t raw = 0xFFFFu;
+    const uint32_t count = tlut.num_entries ? tlut.num_entries : 256u;
+    if (tlut.has_snapshot && idx < 256u && idx < count) {
+        raw = tlut.entries[idx];
+    } else if (tlut.data_vaddr != 0u && idx < count &&
+               Memory::ram_bytes_remaining(tlut.data_vaddr) >= (idx + 1u) * 2u) {
+        raw = mem.read_u16(tlut.data_vaddr + idx * 2u);
+    } else {
         out_rgba[0] = out_rgba[1] = out_rgba[2] = out_rgba[3] = 255u;
         return;
     }
-    uint16_t raw = mem.read_u16(tlut.data_vaddr + idx * 2u);
     if (tlut.format == 0u) { // GX_TL_IA8
         uint8_t a = static_cast<uint8_t>(raw >> 8);
         uint8_t i = static_cast<uint8_t>(raw & 0xFFu);
@@ -1572,12 +1708,104 @@ static inline void decode_tlut_entry(const Memory& mem, const GXTlutSlot& tlut, 
     }
 }
 
+static inline uint32_t estimate_gc_texture_byte_size(uint32_t w, uint32_t h, uint32_t fmt) noexcept {
+    if (w == 0u || h == 0u || w > 1024u || h > 1024u) return 0u;
+    auto align_up = [](uint32_t v, uint32_t a) noexcept { return (v + a - 1u) & ~(a - 1u); };
+    switch (fmt) {
+        case 0u:  // I4 (8x8 blocks, 4bpp)
+        case 8u:  // CI4
+        case 14u: // CMPR (8x8 blocks, 4bpp)
+        case 0x20u: // CTF_R4
+        case 0x30u: // CTF_Z4
+            return (align_up(w, 8u) * align_up(h, 8u)) / 2u;
+        case 1u:  // I8 (8x4 blocks, 8bpp)
+        case 2u:  // IA4
+        case 9u:  // CI8
+        case 0x11u: // Z8
+        case 0x22u: // CTF_RA4
+        case 0x27u: // CTF_A8
+        case 0x28u: // CTF_R8
+        case 0x29u: // CTF_G8
+        case 0x2Au: // CTF_B8
+        case 0x39u: // CTF_Z8M
+        case 0x3Au: // CTF_Z8L
+            return align_up(w, 8u) * align_up(h, 4u);
+        case 3u:  // IA8 (4x4 blocks, 16bpp)
+        case 4u:  // RGB565
+        case 5u:  // RGB5A3
+        case 10u: // CI14X2
+        case 0x13u: // Z16
+        case 0x23u: // CTF_RA8
+        case 0x2Bu: // CTF_RG8
+        case 0x2Cu: // CTF_GB8
+        case 0x3Cu: // CTF_Z16L
+            return align_up(w, 4u) * align_up(h, 4u) * 2u;
+        case 6u:  // RGBA8 (4x4 blocks, 32bpp)
+        case 0x16u: // Z24X8
+        case 0x26u: // CTF_YUVA8
+            return align_up(w, 4u) * align_up(h, 4u) * 4u;
+        default:
+            return 0u;
+    }
+}
+
+uint64_t GX3DInterface::compute_gc_texture_content_hash(
+    const Memory& mem,
+    const GXBoundTexture& tex,
+    const GXTlutSlot* tlut
+) const noexcept {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t kFnvPrime  = 1099511628211ULL;
+    uint64_t h = kFnvOffset;
+    auto mix64 = [&](uint64_t v) noexcept {
+        h ^= v;
+        h *= kFnvPrime;
+    };
+
+    mix64(tex.data_vaddr);
+    mix64((static_cast<uint64_t>(tex.width) << 32) | (static_cast<uint64_t>(tex.height) << 16) | (tex.format & 0xFFu));
+
+    const uint32_t total_bytes = estimate_gc_texture_byte_size(tex.width, tex.height, tex.format);
+    const auto mix_bytes = [&](uint32_t addr, size_t bytes) {
+        if (bytes == 0u) return;
+        const uint8_t* src = mem.raw_ptr(addr);
+        size_t off = 0;
+        for (; off + sizeof(uint64_t) <= bytes; off += sizeof(uint64_t)) {
+            uint64_t word;
+            std::memcpy(&word, src + off, sizeof(word));
+            mix64(word);
+        }
+        for (; off < bytes; ++off) mix64(src[off]);
+    };
+    if (tex.data_vaddr != 0u) {
+        mix_bytes(tex.data_vaddr, (std::min<size_t>)(total_bytes, Memory::ram_bytes_remaining(tex.data_vaddr)));
+    }
+
+    // For palette-indexed formats (CI4=8, CI8=9, CI14X2=10), also hash TLUT palette snapshot/bytes!
+    if (tlut && (tex.format == 8u || tex.format == 9u || tex.format == 10u)) {
+        mix64(tlut->format);
+        mix64(tlut->num_entries);
+        if (tlut->has_snapshot) mix64(tlut->snapshot_hash);
+        if (tlut->data_vaddr != 0u) {
+            const size_t count = tlut->num_entries ? tlut->num_entries : 256u;
+            const size_t format_limit = tex.format == 8u ? 16u : (tex.format == 9u ? 256u : 16384u);
+            const size_t available = (std::min)({count, format_limit,
+                Memory::ram_bytes_remaining(tlut->data_vaddr) / 2u});
+            const size_t snapshotted = tlut->has_snapshot ? (std::min<size_t>)(available, 256u) : 0u;
+            mix_bytes(tlut->data_vaddr + static_cast<uint32_t>(snapshotted * 2u),
+                      (available - snapshotted) * 2u);
+        }
+    }
+    return h;
+}
+
 std::vector<uint8_t> GX3DInterface::decode_gc_texture_to_rgba8(
     const Memory& mem,
     const GXBoundTexture& tex,
     const GXTlutSlot* override_tlut
 ) const {
-    if (tex.width == 0 || tex.height == 0 || tex.data_vaddr < kGcRamBase || !mem.is_valid_range(tex.data_vaddr, 4)) {
+    if (tex.width == 0 || tex.height == 0 || tex.width > 1024u || tex.height > 1024u ||
+        tex.data_vaddr == 0u || Memory::ram_bytes_remaining(tex.data_vaddr) < 4u) {
         return {};
     }
     uint32_t w = tex.width;
@@ -1811,10 +2039,16 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         case 0x8010E7E0u: // VISetBlack
         case 0x8010C434u: // VISetRegs
             return true;
-        case 0x8010C784u: // VISetPreRetraceCallback
+        case 0x8010C784u: { // VISetPreRetraceCallback
+            const uint32_t prev = vi_pre_cb_vaddr_;
+            vi_pre_cb_vaddr_ = ctx.r[3];
+            ctx.r[3] = prev;
+            return true;
+        }
         case 0x8010C7C8u: { // VISetPostRetraceCallback
             uint32_t prev = vi_post_cb_vaddr_;
             vi_post_cb_vaddr_ = ctx.r[3];
+            if (prev != vi_post_cb_vaddr_) last_thp_service_retrace_ = vi_retrace_count_ - 1u;
             ctx.r[3] = prev;
             return true;
         }
@@ -1825,9 +2059,30 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         case 0x8010E76Cu: // VIGetCurrentFrameBuffer
             ctx.r[3] = vi_xfb_vaddr_;
             return true;
-        case 0x8010D0F8u: // VIWaitForRetrace
+        case 0x8010D0F8u: { // VIWaitForRetrace
+            static thread_local bool servicing = false;
+            if (servicing) return true;
             vi_retrace_count_++;
+            const uint32_t pG = mem.read_u32(recomp::sym_addr::kSda_pG);
+            if (pG != 0u && Memory::ram_bytes_remaining(pG) >= 0x14Cu &&
+                (mem.read_u32(pG + 0x148u) & 0x01000000u) != 0u && vi_post_cb_vaddr_ == kThpControl) {
+                struct RetraceGuard {
+                    bool& active;
+                    explicit RetraceGuard(bool& flag) : active(flag) { active = true; }
+                    ~RetraceGuard() { active = false; }
+                } guard(servicing);
+                // Advance the movie and DMA while the guest is waiting. The host frame
+                // accounts for these samples against its regular 59.94 Hz audio budget.
+                PPCContext retrace_ctx = ctx;
+                service_thp_retrace(retrace_ctx, mem);
+                constexpr size_t kSamplesNumerator = 8008u; // 32000 * 1001 / 60000 = 8008 / 15
+                const size_t phase = vi_retrace_count_ % 15u;
+                const size_t samples = ((phase + 1u) * kSamplesNumerator) / 15u - (phase * kSamplesNumerator) / 15u;
+                global_audio_ax_interface().step_audio_frame(retrace_ctx, mem, samples);
+                vi_wait_audio_samples_ += samples;
+            }
             return true;
+        }
         case 0x8010E95Cu: // VIGetRetraceCount
             ctx.r[3] = vi_retrace_count_;
             return true;
@@ -1838,7 +2093,7 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
             ctx.r[3] = 0u; // VI_NTSC (60Hz)
             return true;
         case 0x8010EBC4u: // VIGetDTVStatus
-            ctx.r[3] = 1u; // Progressive scan component cable active
+            ctx.r[3] = 0u; // Skip GameCube 480p component-cable Progressive Scan prompt on HD PC
             return true;
 
         // ====================================================================
@@ -1865,8 +2120,10 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         case 0x80120380u: // GXPixModeSync
         case 0x801203A4u: // GXTexModeSync
         case 0x8011F8F8u: // GXInvalidateVtxCache
+            return true;
         case 0x8012363Cu: // GXInvalidateTexRegion
         case 0x80123748u: // GXInvalidateTexAll
+            invalidate_texture_cache();
             return true;
         case 0x80120598u: // GXSetDrawSyncCallback
         case 0x80120664u: // GXSetDrawDoneCallback
@@ -1952,6 +2209,37 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         // ====================================================================
         // GX Transform, Projection, Viewport & Scissor (0x80125BAC..0x801264A8)
         // ====================================================================
+        case 0x80125BACu: { // GXProject(x, y, z, modelview [r3], projection [r4], viewport [r5], outputs [r6-r8])
+            if (!mem.is_valid_range(ctx.r[3], 48u) || !mem.is_valid_range(ctx.r[4], 28u) ||
+                !mem.is_valid_range(ctx.r[5], 24u) || !mem.is_valid_range(ctx.r[6], 4u) ||
+                !mem.is_valid_range(ctx.r[7], 4u) || !mem.is_valid_range(ctx.r[8], 4u)) {
+                return true;
+            }
+            float eye[3]{};
+            for (uint32_t row = 0u; row < 3u; ++row) {
+                const uint32_t addr = ctx.r[3] + row * 16u;
+                eye[row] = mem.read_f32(addr) * static_cast<float>(ctx.f[1]) +
+                           mem.read_f32(addr + 4u) * static_cast<float>(ctx.f[2]) +
+                           mem.read_f32(addr + 8u) * static_cast<float>(ctx.f[3]) +
+                           mem.read_f32(addr + 12u);
+            }
+            const uint32_t p = ctx.r[4];
+            const uint32_t v = ctx.r[5];
+            const bool perspective = mem.read_f32(p) == 0.0f;
+            const float offset = perspective ? eye[2] : 1.0f;
+            const float inv_w = perspective ? -1.0f / eye[2] : 1.0f;
+            const float clip_x = mem.read_f32(p + 4u) * eye[0] + mem.read_f32(p + 8u) * offset;
+            const float clip_y = mem.read_f32(p + 12u) * eye[1] + mem.read_f32(p + 16u) * offset;
+            const float clip_z = mem.read_f32(p + 20u) * eye[2] + mem.read_f32(p + 24u);
+            const float near_z = mem.read_f32(v + 16u);
+            const float far_z = mem.read_f32(v + 20u);
+            const float screen_x = mem.read_f32(v) + (1.0f + clip_x * inv_w) * mem.read_f32(v + 8u) * 0.5f;
+            const float screen_y = mem.read_f32(v + 4u) + (1.0f - clip_y * inv_w) * mem.read_f32(v + 12u) * 0.5f;
+            mem.write_f32(ctx.r[6], screen_x);
+            mem.write_f32(ctx.r[7], screen_y);
+            mem.write_f32(ctx.r[8], far_z + clip_z * inv_w * (far_z - near_z));
+            return true;
+        }
         case 0x80125D20u: { // GXSetProjection(const f32 mtx[4][4] [r3], GXProjectionType type [r4])
             proj_type_ = ctx.r[4];
             if (const uint8_t* p = mem.fast_ram_ptr(ctx.r[3], 64u)) {
@@ -1985,12 +2273,12 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
                     proj_mtx_[0][2] = read_be_f32_unaligned(p + 8);
                     proj_mtx_[1][2] = read_be_f32_unaligned(p + 16);
                     proj_mtx_[3][2] = -1.0f;
-                    apply_aspect_ratio_to_projection();
                 } else {
                     proj_mtx_[0][3] = read_be_f32_unaligned(p + 8);
                     proj_mtx_[1][3] = read_be_f32_unaligned(p + 16);
                     proj_mtx_[3][3] = 1.0f;
                 }
+                apply_aspect_ratio_to_projection();
             } else if (ctx.r[3] >= kGcRamBase && mem.is_valid_range(ctx.r[3], 28)) {
                 proj_type_ = static_cast<uint32_t>(mem.read_f32(ctx.r[3] + 0));
                 std::memset(proj_mtx_, 0, sizeof(proj_mtx_));
@@ -2002,14 +2290,27 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
                     proj_mtx_[0][2] = mem.read_f32(ctx.r[3] + 8);
                     proj_mtx_[1][2] = mem.read_f32(ctx.r[3] + 16);
                     proj_mtx_[3][2] = -1.0f;
-                    apply_aspect_ratio_to_projection();
                 } else {
                     proj_mtx_[0][3] = mem.read_f32(ctx.r[3] + 8);
                     proj_mtx_[1][3] = mem.read_f32(ctx.r[3] + 16);
                     proj_mtx_[3][3] = 1.0f;
                 }
+                apply_aspect_ratio_to_projection();
             }
             batch_state_dirty_ = true;
+            return true;
+        }
+        case 0x80125E94u: { // GXGetProjectionv(f32* projection [r3])
+            if (mem.is_valid_range(ctx.r[3], 28u)) {
+                const uint32_t offset_col = proj_type_ == 0u ? 2u : 3u;
+                const float packed[] = {
+                    static_cast<float>(proj_type_), guest_proj_x_scale_, proj_mtx_[0][offset_col],
+                    proj_mtx_[1][1], proj_mtx_[1][offset_col], proj_mtx_[2][2], proj_mtx_[2][3],
+                };
+                for (uint32_t i = 0; i < 7u; ++i) {
+                    mem.write_f32(ctx.r[3] + i * 4u, packed[i]);
+                }
+            }
             return true;
         }
         case 0x80125FACu: { // GXLoadPosMtxImm(const f32 mtx[3][4] [r3], u32 id [r4])
@@ -2088,6 +2389,14 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
             batch_state_dirty_ = true;
             return true;
         }
+        case 0x80126358u: { // GXGetViewportv(f32* viewport [r3])
+            if (mem.is_valid_range(ctx.r[3], 24u)) {
+                for (uint32_t i = 0; i < 6u; ++i) {
+                    mem.write_f32(ctx.r[3] + i * 4u, viewport_[i]);
+                }
+            }
+            return true;
+        }
         case 0x80126390u: { // GXSetScissor(u32 left, u32 top, u32 wd, u32 ht)
             scissor_[0] = ctx.r[3];
             scissor_[1] = ctx.r[4];
@@ -2117,6 +2426,7 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
                 mem.write_u8(ctx.r[3]  + 12, static_cast<uint8_t>(ctx.r[8]));
                 mem.write_u8(ctx.r[3]  + 13, static_cast<uint8_t>(ctx.r[9]));
                 mem.write_u32(ctx.r[3] + 16, 0u);
+                invalidate_texture_cache();
             }
             return true;
         }
@@ -2130,6 +2440,7 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
                 mem.write_u8(ctx.r[3]  + 12, static_cast<uint8_t>(ctx.r[8]));
                 mem.write_u8(ctx.r[3]  + 13, static_cast<uint8_t>(ctx.r[9]));
                 mem.write_u32(ctx.r[3] + 16, tlut_name);
+                invalidate_texture_cache();
             }
             return true;
         }
@@ -2142,7 +2453,7 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         case 0x8012319Cu: { // GXLoadTexObj(const GXTexObj* obj [r3], GXTexMapID id [r4])
             const uint32_t slot = ctx.r[4] & 7u;
             if (const uint8_t* src = mem.fast_ram_ptr(ctx.r[3], 20u)) {
-                bound_textures_[slot].data_vaddr = read_be32_unaligned(src + 0);
+                bound_textures_[slot].data_vaddr = kGcRamBase | (read_be32_unaligned(src + 0) & 0x3FFFFFFFu);
                 bound_textures_[slot].width      = read_be16_unaligned(src + 4);
                 bound_textures_[slot].height     = read_be16_unaligned(src + 6);
                 bound_textures_[slot].format     = read_be32_unaligned(src + 8);
@@ -2166,9 +2477,27 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         case 0x8012327Cu: { // GXLoadTlut(const GXTlutObj* tlut_obj [r3], u32 tlut_name [r4])
             const uint32_t idx = ctx.r[4] % 20u;
             if (const uint8_t* src = mem.fast_ram_ptr(ctx.r[3], 12u)) {
-                tlut_slots_[idx].data_vaddr  = read_be32_unaligned(src + 0);
-                tlut_slots_[idx].format      = read_be32_unaligned(src + 4);
-                tlut_slots_[idx].num_entries = read_be16_unaligned(src + 8);
+                auto& slot = tlut_slots_[idx];
+                slot.data_vaddr   = read_be32_unaligned(src + 0);
+                slot.format       = read_be32_unaligned(src + 4);
+                slot.num_entries  = read_be16_unaligned(src + 8);
+                slot.has_snapshot = false;
+                // Snapshot palette bytes into TMEM immediately so subsequent RAM reuse
+                // (e.g. suit swap loading into a fixed buffer) cannot corrupt active palettes.
+                const uint32_t count = (slot.num_entries > 0u) ? (std::min)(static_cast<uint32_t>(slot.num_entries), 256u) : 256u;
+                uint64_t sh = 14695981039346656037ULL ^ slot.format;
+                sh *= 1099511628211ULL;
+                if (slot.data_vaddr != 0u && Memory::ram_bytes_remaining(slot.data_vaddr) >= count * 2u) {
+                    for (uint32_t e = 0u; e < count; ++e) {
+                        const uint16_t v = mem.read_u16(slot.data_vaddr + e * 2u);
+                        slot.entries[e] = v;
+                        sh ^= v;
+                        sh *= 1099511628211ULL;
+                    }
+                    slot.has_snapshot = true;
+                }
+                slot.snapshot_hash = sh;
+                invalidate_texture_cache();
                 stage1_dirty_ = true;
                 batch_state_dirty_ = true;
             }
@@ -2180,6 +2509,7 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         case 0x80122B5Cu: // GXInitTexObjData(GXTexObj* obj [r3], void* image_ptr [r4])
             if (ctx.r[3] >= kGcRamBase && mem.is_valid_range(ctx.r[3], 4)) {
                 mem.write_u32(ctx.r[3] + 0, ctx.r[4]);
+                invalidate_texture_cache();
             }
             return true;
         case 0x80122B74u: // GXInitTexObjWrapMode(GXTexObj* obj [r3], u32 wrap_s [r4], u32 wrap_t [r5])
@@ -2540,7 +2870,7 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
             } else if (ctx.r[4] >= kGcRamBase && mem.is_valid_range(ctx.r[4], 4)) {
                 for (int k = 0; k < 4; ++k) tev_colors_[id][k] = mem.read_u8(ctx.r[4] + k) / 255.0f;
             }
-            if (id == 0u) batch_state_dirty_ = true;
+            batch_state_dirty_ = true;
             return true;
         }
         case 0x80124C10u: { // GXSetTevColorS10(GXTevRegID id [r3], GXColorS10 color [r4])
@@ -2553,11 +2883,19 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
             } else if (ctx.r[4] >= kGcRamBase && mem.is_valid_range(ctx.r[4], 8)) {
                 for (int k = 0; k < 4; ++k) tev_colors_[id][k] = std::clamp(mem.read_s16(ctx.r[4] + k * 2) / 255.0f, 0.0f, 1.0f);
             }
-            if (id == 0u) batch_state_dirty_ = true;
+            batch_state_dirty_ = true;
             return true;
         }
-        case 0x80124C84u: // GXSetTevKColor
+        case 0x80124C84u: { // GXSetTevKColor(GXTevKColorID id [r3], GXColor color [r4])
+            uint32_t id = ctx.r[3] & 3u;
+            if (const uint8_t* p = mem.fast_ram_ptr(ctx.r[4], 4u)) {
+                for (int k = 0; k < 4; ++k) tev_kcolors_[id][k] = p[k] / 255.0f;
+            } else if (ctx.r[4] >= kGcRamBase && mem.is_valid_range(ctx.r[4], 4)) {
+                for (int k = 0; k < 4; ++k) tev_kcolors_[id][k] = mem.read_u8(ctx.r[4] + k) / 255.0f;
+            }
+            batch_state_dirty_ = true;
             return true;
+        }
         case 0x80124A88u: { // GXSetTevAlphaIn(stage [r3], a [r4], b [r5], c [r6], d [r7])
             uint32_t st = ctx.r[3] & 15u;
             tev_stages_[st].alpha_in[0] = static_cast<uint8_t>(ctx.r[4] & 0xFFu);
@@ -2612,12 +2950,13 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
                     tev_mode_ = 1u; // GX_DECAL
                 } else if (a == 10u && b == 12u && c == 8u && d == 15u) {
                     tev_mode_ = 2u; // GX_BLEND (lerp RASC -> ONE by TEXC)
-                } else if (a == 10u && b == 2u && c == 8u && d == 15u) {
-                    tev_mode_ = 6u; // lerp(RASC, C0, TEXC)
-                } else if (a == 15u && ((b == 8u && c == 2u) || (b == 2u && c == 8u)) && d == 15u) {
-                    tev_mode_ = 5u; // TEXC * C0
-                } else if (a == 15u && b == 15u && c == 15u && d == 2u) {
-                    tev_mode_ = 7u; // C0 flat
+                } else if (a == 10u && (b == 2u || b == 4u || b == 6u || b == 14u) && c == 8u && d == 15u) {
+                    tev_mode_ = 6u; // lerp(RASC, Creg/KONST, TEXC)
+                } else if (a == 15u && ((b == 8u && (c == 2u || c == 4u || c == 6u || c == 14u)) ||
+                                        ((b == 2u || b == 4u || b == 6u || b == 14u) && c == 8u)) && d == 15u) {
+                    tev_mode_ = 5u; // TEXC * Creg/KONST
+                } else if (a == 15u && b == 15u && c == 15u && (d == 2u || d == 4u || d == 6u || d == 14u)) {
+                    tev_mode_ = 7u; // Creg/KONST flat
                 } else if (a == 8u || b == 8u || c == 8u || d == 8u ||
                            a == 9u || b == 9u || c == 9u || d == 9u) {
                     tev_mode_ = 0u; // GX_MODULATE
@@ -2633,7 +2972,7 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         case 0x80124F98u: { // GXSetTevOrder(stage [r3], coord [r4], map [r5], color [r6])
             uint32_t st = ctx.r[3] & 15u;
             tev_stages_[st].tex_coord = static_cast<uint8_t>(ctx.r[4] & 0xFFu);
-            tev_stages_[st].tex_map   = static_cast<uint8_t>(ctx.r[5] & 0xFFu);
+            tev_stages_[st].tex_map   = (ctx.r[5] & 0x100u) ? 0xFFu : static_cast<uint8_t>(ctx.r[5]);
             tev_stages_[st].chan_id   = static_cast<uint8_t>(ctx.r[6] & 0xFFu);
             stage1_dirty_ = true;
             batch_state_dirty_ = true;
@@ -2694,15 +3033,62 @@ bool GX3DInterface::dispatch_gx_vi_call(uint32_t vaddr, PPCContext& ctx, Memory&
         case 0x80121904u: // GXSetDispCopyGamma(GXGamma gamma [r3])
             disp_copy_gamma_ = ctx.r[3] & 0x03u;
             return true;
-        case 0x80121920u: // GXCopyDisp
-        case 0x80121A7Cu: // GXCopyTex
+        case 0x80120FDCu: { // GXSetTexCopySrc(u16 left [r3], u16 top [r4], u16 wd [r5], u16 ht [r6])
+            tex_copy_src_[0] = static_cast<uint16_t>(ctx.r[3] & 0xFFFFu);
+            tex_copy_src_[1] = static_cast<uint16_t>(ctx.r[4] & 0xFFFFu);
+            tex_copy_src_[2] = static_cast<uint16_t>(ctx.r[5] & 0xFFFFu);
+            tex_copy_src_[3] = static_cast<uint16_t>(ctx.r[6] & 0xFFFFu);
             return true;
+        }
+        case 0x801210A8u: { // GXSetTexCopyDst(u16 wd [r3], u16 ht [r4], GXTexFmt fmt [r5], GXBool mipmap [r6])
+            tex_copy_dst_[0] = static_cast<uint16_t>(ctx.r[3] & 0xFFFFu);
+            tex_copy_dst_[1] = static_cast<uint16_t>(ctx.r[4] & 0xFFFFu);
+            tex_copy_fmt_    = ctx.r[5];
+            tex_copy_mipmap_ = (ctx.r[6] != 0u);
+            return true;
+        }
+        case 0x80121920u: // GXCopyDisp
+            return true;
+        case 0x80121A7Cu: { // GXCopyTex(void* dest [r3], GXBool clear [r4])
+            const uint32_t phys = ctx.r[3] & 0x3FFFFFFFu;
+            const uint32_t dest = kGcRamBase | phys;
+            const auto copy_extent = [this](uint32_t dst, uint32_t src) {
+                if (dst != 0u || src == 0u || !tex_copy_mipmap_) {
+                    return dst != 0u ? dst : src;
+                }
+                return (std::max)(1u, src >> 1u);
+            };
+            const uint32_t w = copy_extent(tex_copy_dst_[0], tex_copy_src_[2]);
+            const uint32_t h = copy_extent(tex_copy_dst_[1], tex_copy_src_[3]);
+            if (w == 0u || h == 0u || w > 1024u || h > 1024u) {
+                return true;
+            }
+            const uint32_t bytes = estimate_gc_texture_byte_size(w, h, tex_copy_fmt_);
+            uint8_t* dst = bytes != 0u ? mem.fast_ram_ptr(dest, bytes) : nullptr;
+            if (!dst) return true;
+
+            // The host batches render later. Initialize the full tiled copy buffer for GX sampling now.
+            if (tex_copy_fmt_ == GX_TF_RGB565) {
+                const uint16_t rgb565 = static_cast<uint16_t>(
+                    ((static_cast<uint32_t>(clear_rgba_[0]) >> 3u) << 11u) |
+                    ((static_cast<uint32_t>(clear_rgba_[1]) >> 2u) << 5u) |
+                    (static_cast<uint32_t>(clear_rgba_[2]) >> 3u));
+                for (uint32_t off = 0u; off < bytes; off += 2u) {
+                    dst[off] = static_cast<uint8_t>(rgb565 >> 8u);
+                    dst[off + 1u] = static_cast<uint8_t>(rgb565);
+                }
+            } else {
+                std::memset(dst, 0, bytes);
+            }
+            invalidate_texture_cache();
+            return true;
+        }
 
         default:
             // Catch-all for any remaining GX* (0x8011BED8..0x801279EC) or VI* (0x8010C434..0x8010EEC8) calls
             if ((vaddr >= 0x8010C434u && vaddr <= 0x8010EEC8u) ||
                 (vaddr >= 0x8011BED8u && vaddr <= 0x801279ECu)) {
-                return true;
+                return recomp::lookup_recompiled_function(vaddr) != nullptr;
             }
             break;
     }

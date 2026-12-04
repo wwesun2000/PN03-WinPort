@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -33,8 +34,36 @@ static std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-static bool has_log_extension(const fs::path& p) {
-    return to_lower_ascii(p.extension().string()) == ".log";
+static bool is_archive_name(const std::string& name, const std::string& base) {
+    if (!name.starts_with(base) || name.size() != base.size() + 25u ||
+        name[base.size()] != '_' || !name.ends_with(".log")) return false;
+    const std::string_view stamp(name.data() + base.size() + 1u, 20u);
+    for (size_t i = 0; i < stamp.size(); ++i) {
+        if (i == 8u || i == 15u) {
+            if (stamp[i] != '_') return false;
+        } else if (stamp[i] < '0' || stamp[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<ArchiveEntry> find_archives(const fs::path& dir, const std::string& base) {
+    std::vector<ArchiveEntry> archives;
+    std::error_code iterate_ec;
+    for (fs::directory_iterator it(dir, iterate_ec), end; !iterate_ec && it != end; it.increment(iterate_ec)) {
+        const auto& entry = *it;
+        std::error_code ec;
+        if (entry.symlink_status(ec).type() != fs::file_type::regular || ec) continue;
+        const fs::path& path = entry.path();
+        const std::string name = path.filename().string();
+        if (!is_archive_name(name, base)) continue;
+        const auto size = entry.file_size(ec);
+        if (ec) continue;
+        const auto time = entry.last_write_time(ec);
+        if (!ec) archives.push_back({path, size, time, name});
+    }
+    return archives;
 }
 
 static void format_local_timestamp(std::string& out_log_ts, std::string& out_file_ts) {
@@ -177,16 +206,22 @@ void Logger::rotate_locked() {
     std::error_code ec;
     if (fs::exists(src, ec)) {
         fs::path dst;
+        bool available = false;
         for (int attempt = 0; attempt < 10000; ++attempt) {
             char seqbuf[16];
             std::snprintf(seqbuf, sizeof(seqbuf), "%04u", (++rotate_seq_) % 10000u);
             dst = fs::path(cfg_.log_dir) / (cfg_.base_name + "_" + file_ts + "_" + seqbuf + ".log");
-            if (!fs::exists(dst, ec)) break;
+            if (!fs::exists(dst, ec) && !ec) { available = true; break; }
+            if (ec) break;
         }
-        fs::rename(src, dst, ec);
-        if (ec) {
-            fs::remove(src, ec);
+        if (available) fs::rename(src, dst, ec);
+        if (!available || ec) {
+            stream_.open(src, std::ios::binary | std::ios::app);
+            return;
         }
+    } else if (ec) {
+        stream_.open(src, std::ios::binary | std::ios::app);
+        return;
     }
 
     current_bytes_ = 0;
@@ -195,34 +230,10 @@ void Logger::rotate_locked() {
 }
 
 void Logger::prune_old_logs_locked() {
-    std::error_code ec;
-    const fs::path dir(cfg_.log_dir);
-    if (!fs::exists(dir, ec)) return;
-
-    const fs::path active_norm = fs::weakly_canonical(fs::path(active_path_), ec);
-    const std::string active_name = fs::path(active_path_).filename().string();
-
-    std::vector<ArchiveEntry> archives;
+    if (active_path_.empty()) return;
+    auto archives = find_archives(cfg_.log_dir, cfg_.base_name);
     uint64_t total_bytes = current_bytes_;
-    if (total_bytes == 0 && fs::exists(active_path_, ec)) {
-        total_bytes = static_cast<uint64_t>(fs::file_size(active_path_, ec));
-    }
-
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        const fs::path p = entry.path();
-        if (!has_log_extension(p)) continue;
-        if (p.filename().string() == active_name) continue;
-        if (!active_norm.empty()) {
-            std::error_code ec2;
-            if (fs::weakly_canonical(p, ec2) == active_norm) continue;
-        }
-
-        const uint64_t sz = static_cast<uint64_t>(entry.file_size(ec));
-        const auto mt = entry.last_write_time(ec);
-        total_bytes += sz;
-        archives.push_back(ArchiveEntry{p, sz, mt, p.filename().string()});
-    }
+    for (const auto& archive : archives) total_bytes += archive.size;
 
     std::sort(archives.begin(), archives.end(), [](const ArchiveEntry& a, const ArchiveEntry& b) {
         if (a.mtime != b.mtime) return a.mtime < b.mtime;
@@ -230,28 +241,25 @@ void Logger::prune_old_logs_locked() {
     });
 
     size_t idx = 0;
+    size_t file_count = archives.size() + 1u;
     while (idx < archives.size() &&
-           (total_bytes > cfg_.max_total_bytes || (archives.size() - idx + 1u) > cfg_.max_files)) {
+           (total_bytes > cfg_.max_total_bytes || file_count > cfg_.max_files)) {
         std::error_code rm_ec;
         if (fs::remove(archives[idx].path, rm_ec)) {
             if (total_bytes >= archives[idx].size) total_bytes -= archives[idx].size;
             else total_bytes = 0;
+            --file_count;
         }
         ++idx;
     }
 }
 
 uint64_t Logger::total_directory_log_bytes_locked() const {
+    if (active_path_.empty()) return 0;
     std::error_code ec;
-    const fs::path dir(cfg_.log_dir);
-    if (!fs::exists(dir, ec)) return 0;
-    uint64_t total = 0;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        if (has_log_extension(entry.path())) {
-            total += static_cast<uint64_t>(entry.file_size(ec));
-        }
-    }
+    const auto active_size = fs::file_size(active_path_, ec);
+    uint64_t total = ec ? 0u : active_size;
+    for (const auto& archive : find_archives(cfg_.log_dir, cfg_.base_name)) total += archive.size;
     return total;
 }
 
@@ -287,8 +295,7 @@ void Logger::log(LogLevel lvl, const char* category, const std::string& msg) {
     }
 
     if (stream_.is_open()) {
-        stream_.write(line.data(), static_cast<std::streamsize>(line.size()));
-        current_bytes_ += line.size();
+        if (stream_.write(line.data(), static_cast<std::streamsize>(line.size()))) current_bytes_ += line.size();
         ++line_counter_;
         if (static_cast<int>(lvl) >= static_cast<int>(LogLevel::Warn) ||
             lvl == LogLevel::Trace ||
@@ -360,17 +367,7 @@ uint64_t Logger::total_directory_log_bytes() const {
 
 uint32_t Logger::archive_count() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::error_code ec;
-    const fs::path dir(cfg_.log_dir);
-    if (!fs::exists(dir, ec)) return 0;
-    const std::string active_name = fs::path(active_path_).filename().string();
-    uint32_t count = 0;
-    for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        if (!has_log_extension(entry.path())) continue;
-        if (entry.path().filename().string() != active_name) ++count;
-    }
-    return count;
+    return active_path_.empty() ? 0u : static_cast<uint32_t>(find_archives(cfg_.log_dir, cfg_.base_name).size());
 }
 
 Logger& global_logger() {

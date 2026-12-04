@@ -156,6 +156,13 @@ public:
         return (phys < kGcRamSize) ? phys : 0u;
     }
 
+    static constexpr size_t ram_bytes_remaining(uint32_t vaddr) noexcept {
+        const uint32_t phys = vaddr & 0x1FFFFFFFu;
+        const uint32_t region = vaddr & 0xE0000000u;
+        return (region == 0u || region == 0x80000000u || region == 0xC0000000u) &&
+               phys < kGcRamSize ? kGcRamSize - phys : 0u;
+    }
+
     PN03_FORCEINLINE uint8_t* fast_ram_ptr(uint32_t vaddr, size_t access_bytes) noexcept {
         if ((vaddr & 0xBE000000u) == 0x80000000u) [[likely]] {
             const uint32_t phys = vaddr & 0x01FFFFFFu;
@@ -212,7 +219,7 @@ public:
     PN03_FORCEINLINE uint16_t read_u16(uint32_t vaddr) const {
         const uint8_t* p = translate(vaddr, 2);
         uint16_t raw = 0;
-        std::memcpy(&raw, p, sizeof(uint16_t));
+        if (p) std::memcpy(&raw, p, sizeof(uint16_t));
         return bswap16(raw);
     }
 
@@ -223,7 +230,7 @@ public:
     PN03_FORCEINLINE uint32_t read_u32(uint32_t vaddr) const {
         const uint8_t* p = translate(vaddr, 4);
         uint32_t raw = 0;
-        std::memcpy(&raw, p, sizeof(uint32_t));
+        if (p) std::memcpy(&raw, p, sizeof(uint32_t));
         return bswap32(raw);
     }
 
@@ -234,7 +241,7 @@ public:
     PN03_FORCEINLINE uint64_t read_u64(uint32_t vaddr) const {
         const uint8_t* p = translate(vaddr, 8);
         uint64_t raw = 0;
-        std::memcpy(&raw, p, sizeof(uint64_t));
+        if (p) std::memcpy(&raw, p, sizeof(uint64_t));
         return bswap64(raw);
     }
 
@@ -306,11 +313,10 @@ public:
 
     std::string read_cstring(uint32_t vaddr, size_t max_len = 256) const {
         if (!is_valid_range(vaddr, 1)) return {};
-        const uint8_t* p = translate(vaddr, 1);
-        uint32_t off = vaddr & 0x1FFFFFFFu;
         std::string s;
-        for (size_t i = 0; i < max_len && (off + i) < ram_.size(); ++i) {
-            char c = static_cast<char>(p[i]);
+        for (size_t i = 0; i < max_len && i <= UINT32_MAX - vaddr &&
+                           is_valid_range(vaddr, i + 1); ++i) {
+            char c = static_cast<char>(read_u8(vaddr + static_cast<uint32_t>(i)));
             if (c == '\0') break;
             s.push_back(c);
         }
@@ -323,7 +329,7 @@ public:
     }
 
     void write_bytes(uint32_t vaddr, const void* src, size_t len) {
-        if (len == 0) return;
+        if (len == 0 || !src || !is_valid_range(vaddr, len)) return;
         uint8_t* p = translate(vaddr, len);
         std::memcpy(p, src, len);
     }
@@ -346,61 +352,55 @@ private:
     PN03_NOINLINE uint8_t* translate_slow(uint32_t vaddr, size_t access_bytes) noexcept {
         if (is_mmio_addr(vaddr)) {
             uint32_t off = vaddr & 0xFFFFu;
-            if (off + access_bytes <= mmio_.size()) return &mmio_[off];
+            if (access_bytes <= mmio_.size() - off) return &mmio_[off];
         }
-        if (vaddr >= kAramBase && vaddr < kAramBase + kAramSize && (vaddr - kAramBase) + access_bytes <= aram_.size()) {
+        if (vaddr >= kAramBase && vaddr - kAramBase < aram_.size() && access_bytes <= aram_.size() - (vaddr - kAramBase)) {
             return &aram_[vaddr - kAramBase];
         }
-        if (vaddr >= kLcBase && vaddr < kLcBase + kLcSize && (vaddr - kLcBase) + access_bytes <= lc_.size()) {
+        if (vaddr >= kLcBase && vaddr < kLcBase + kLcSize && access_bytes <= lc_.size() - (vaddr - kLcBase)) {
             return &lc_[vaddr - kLcBase];
         }
-        uint32_t phys = vaddr & 0x1FFFFFFFu;
-        if (((vaddr >= 0x80000000u && vaddr < 0x80000000u + kGcRamSize) ||
-             (vaddr >= 0xC0000000u && vaddr < 0xC0000000u + kGcRamSize)) &&
-            (phys + access_bytes <= ram_.size())) {
-            return &ram_[phys];
+        if (const size_t remaining = ram_bytes_remaining(vaddr); remaining && access_bytes <= remaining) {
+            return &ram_[vaddr & 0x1FFFFFFFu];
         }
-        return &mmio_[0];
+        return nullptr;
     }
 
     PN03_NOINLINE const uint8_t* translate_slow(uint32_t vaddr, size_t access_bytes) const noexcept {
         if (is_mmio_addr(vaddr)) {
             uint32_t off = vaddr & 0xFFFFu;
-            if (off + access_bytes <= mmio_.size()) return &mmio_[off];
+            if (access_bytes <= mmio_.size() - off) return &mmio_[off];
         }
-        if (vaddr >= kAramBase && vaddr < kAramBase + kAramSize && (vaddr - kAramBase) + access_bytes <= aram_.size()) {
+        if (vaddr >= kAramBase && vaddr - kAramBase < aram_.size() && access_bytes <= aram_.size() - (vaddr - kAramBase)) {
             return &aram_[vaddr - kAramBase];
         }
-        if (vaddr >= kLcBase && vaddr < kLcBase + kLcSize && (vaddr - kLcBase) + access_bytes <= lc_.size()) {
+        if (vaddr >= kLcBase && vaddr < kLcBase + kLcSize && access_bytes <= lc_.size() - (vaddr - kLcBase)) {
             return &lc_[vaddr - kLcBase];
         }
-        uint32_t phys = vaddr & 0x1FFFFFFFu;
-        if (((vaddr >= 0x80000000u && vaddr < 0x80000000u + kGcRamSize) ||
-             (vaddr >= 0xC0000000u && vaddr < 0xC0000000u + kGcRamSize)) &&
-            (phys + access_bytes <= ram_.size())) {
-            return &ram_[phys];
+        if (const size_t remaining = ram_bytes_remaining(vaddr); remaining && access_bytes <= remaining) {
+            return &ram_[vaddr & 0x1FFFFFFFu];
         }
-        return &mmio_[0];
+        return nullptr;
     }
 
     PN03_NOINLINE bool is_valid_range_slow(uint32_t vaddr, size_t access_bytes) const noexcept {
         if (is_mmio_addr(vaddr)) {
-            return ((vaddr & 0xFFFFu) + access_bytes) <= mmio_.size();
+            return access_bytes <= mmio_.size() - (vaddr & 0xFFFFu);
         }
         if (vaddr >= kAramBase && vaddr < kAramBase + kAramSize) {
-            return ((vaddr - kAramBase) + access_bytes) <= aram_.size();
+            const size_t off = vaddr - kAramBase;
+            return off < aram_.size() && access_bytes <= aram_.size() - off;
         }
         if (vaddr >= kLcBase && vaddr < kLcBase + kLcSize) {
-            return ((vaddr - kLcBase) + access_bytes) <= lc_.size();
+            return access_bytes <= lc_.size() - (vaddr - kLcBase);
         }
-        return false;
+        const size_t remaining = ram_bytes_remaining(vaddr);
+        return remaining && access_bytes <= remaining;
     }
 
     PN03_NOINLINE uint8_t read_u8_slow(uint32_t vaddr) const {
-        if (is_mmio_addr(vaddr)) return mmio_[vaddr & 0xFFFFu];
-        if (vaddr >= kAramBase && vaddr < kAramBase + kAramSize) return aram_[vaddr - kAramBase];
-        if (vaddr >= kLcBase && vaddr < kLcBase + kLcSize) return lc_[vaddr - kLcBase];
-        return ram_[translate(vaddr)];
+        const auto* p = translate_slow(vaddr, 1);
+        return p ? *p : 0u;
     }
 
     PN03_NOINLINE void write_u8_slow(uint32_t vaddr, uint8_t val) {
@@ -408,7 +408,7 @@ private:
             if (on_fifo_u8) on_fifo_u8(fifo_user, val);
             return;
         }
-        *translate_slow(vaddr, 1) = val;
+        if (auto* p = translate_slow(vaddr, 1)) *p = val;
     }
 
     PN03_NOINLINE void write_u16_slow(uint32_t vaddr, uint16_t val) {
@@ -418,7 +418,7 @@ private:
         }
         uint8_t* p = translate_slow(vaddr, 2);
         uint16_t be = bswap16(val);
-        std::memcpy(p, &be, sizeof(uint16_t));
+        if (p) std::memcpy(p, &be, sizeof(uint16_t));
     }
 
     PN03_NOINLINE void write_u32_slow(uint32_t vaddr, uint32_t val) {
@@ -428,7 +428,7 @@ private:
         }
         uint8_t* p = translate_slow(vaddr, 4);
         uint32_t be = bswap32(val);
-        std::memcpy(p, &be, sizeof(uint32_t));
+        if (p) std::memcpy(p, &be, sizeof(uint32_t));
     }
 
     PN03_NOINLINE void write_u64_slow(uint32_t vaddr, uint64_t val) {
@@ -441,7 +441,7 @@ private:
         }
         uint8_t* p = translate_slow(vaddr, 8);
         uint64_t be = bswap64(val);
-        std::memcpy(p, &be, sizeof(uint64_t));
+        if (p) std::memcpy(p, &be, sizeof(uint64_t));
     }
 
     PN03_NOINLINE void write_f32_slow(uint32_t vaddr, float val) {
@@ -675,6 +675,7 @@ struct PPCContext {
     }
 
     PN03_FORCEINLINE void lmw(Memory& mem, int start_reg, uint32_t addr) {
+        if (start_reg < 0) return;
         mem_ptr = &mem;
         if (start_reg >= 0 && start_reg < 32) [[likely]] {
             if (const uint8_t* p = mem.fast_ram_ptr(addr, static_cast<size_t>(32 - start_reg) * 4u)) [[likely]] {
@@ -692,6 +693,7 @@ struct PPCContext {
     }
 
     PN03_FORCEINLINE void stmw(Memory& mem, int start_reg, uint32_t addr) {
+        if (start_reg < 0) return;
         mem_ptr = &mem;
         if (start_reg >= 0 && start_reg < 32) [[likely]] {
             if (uint8_t* p = mem.fast_ram_ptr(addr, static_cast<size_t>(32 - start_reg) * 4u)) [[likely]] {

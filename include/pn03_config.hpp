@@ -37,7 +37,8 @@ enum class GameLanguage : int {
     French            = 3, // /id/fra (*_f.dat)
     Spanish           = 4, // /id/spa (*_s.dat)
     Italian           = 5, // /id/ita (*_i.dat)
-    SimplifiedChinese = 6  // External UTF-8 Chinese Localization Overlay (zh_CN)
+    SimplifiedChinese  = 6, // External UTF-8 Chinese Localization Overlay (zh_CN)
+    TraditionalChinese = 7  // External UTF-8 Traditional Chinese Localization Overlay (zh_TW)
 };
 
 enum class XboxInputSource : int {
@@ -123,6 +124,29 @@ struct RuntimeConfig {
     int              bind_gc_start          = static_cast<int>(XboxInputSource::BtnStart);
     int              bind_guide_target      = static_cast<int>(GuideActionTarget::GcStart);
 
+    // Custom PC Keyboard Mappings (Win32 Virtual-Key codes)
+    int              kb_move_up             = 0x57; // 'W'
+    int              kb_move_down           = 0x53; // 'S'
+    int              kb_move_left           = 0x41; // 'A'
+    int              kb_move_right          = 0x44; // 'D'
+    int              kb_cam_up              = 0x49; // 'I'
+    int              kb_cam_down            = 0x4B; // 'K'
+    int              kb_cam_left            = 0x4A; // 'J'
+    int              kb_cam_right           = 0x4C; // 'L'
+    int              kb_btn_a               = 0x5A; // 'Z' (Shoot / Confirm)
+    int              kb_btn_b               = 0x58; // 'X' (Guard / Dodge / Back)
+    int              kb_btn_x               = 0x43; // 'C' (Energy Drive / Barrier)
+    int              kb_btn_y               = 0x56; // 'V' (Dodge / Energy Drive)
+    int              kb_btn_l               = 0x51; // 'Q' (Lock-On / Strafe Left)
+    int              kb_btn_r               = 0x45; // 'E' (Boost / Quick-Turn)
+    int              kb_btn_z               = 0x09; // VK_TAB (Status / Map)
+    int              kb_btn_start           = 0x0D; // VK_RETURN (Pause / Menu)
+
+    // Optional PC Mouse Support (Off by default)
+    bool             enable_mouse_controls  = false;
+    float            mouse_sensitivity      = 1.0f; // 0.25 .. 3.00
+    bool             mouse_invert_y         = false;
+
     // Developer / Module Settings
     bool             load_tools_rel_debug   = false; // Load module/Tools.rel (Sound Test & File Reload)
     bool             skip_launcher_gui      = false;
@@ -141,8 +165,10 @@ struct RuntimeConfig {
     uint32_t         log_max_files          = 12;
 
     void apply_control_preset(int preset_idx);
+    void reset_keyboard_defaults();
     static const char* xbox_input_source_label(int src);
     static const char* guide_action_label(int target);
+    static std::string vk_code_label(int vk);
 
     bool save_to_json(const std::string& path) const;
     static RuntimeConfig load_from_json(const std::string& path);

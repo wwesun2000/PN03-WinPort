@@ -1,5 +1,6 @@
 #include "pn03_runtime.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -32,6 +33,29 @@ static uint32_t read_be32(const uint8_t* p) {
            static_cast<uint32_t>(p[3]);
 }
 
+static bool read_at(std::ifstream& file, uint64_t offset, void* dst, size_t size) {
+    file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    return file && (size == 0 || file.read(static_cast<char*>(dst), static_cast<std::streamsize>(size)));
+}
+
+static fs::path extracted_file_path(const std::string& base, const std::string& virtual_path) {
+    const auto first = virtual_path.find_first_not_of('/');
+    if (first == std::string::npos) return {};
+    const fs::path rel(virtual_path.substr(first));
+    if (rel.has_root_path()) return {};
+
+    std::error_code ec;
+    const auto root = fs::weakly_canonical(base, ec);
+    if (ec) return {};
+    for (const auto& dir : {root, root / "files"}) {
+        const auto local = fs::weakly_canonical(dir / rel, ec);
+        if (ec || !fs::is_regular_file(local, ec)) continue;
+        const auto [root_end, child] = std::mismatch(root.begin(), root.end(), local.begin(), local.end());
+        if (root_end == root.end() && child != local.end()) return local;
+    }
+    return {};
+}
+
 std::string IsoStreamReader::normalize_gc_path(const std::string& p) {
     std::string out;
     out.reserve(p.size() + 2);
@@ -46,22 +70,34 @@ std::string IsoStreamReader::normalize_gc_path(const std::string& p) {
 }
 
 bool IsoStreamReader::open(const std::string& iso_or_sys_path, std::string& err_msg) {
+    if (g_active_iso_reader == this) set_active_instance(nullptr);
     is_open_ = false;
     files_.clear();
     path_index_.clear();
 
     bool ok = false;
-    if (fs::is_directory(iso_or_sys_path)) {
+    std::error_code ec;
+    if (fs::is_directory(iso_or_sys_path, ec)) {
         fs::path boot_p = fs::path(iso_or_sys_path) / "sys" / "boot.bin";
         fs::path fst_p  = fs::path(iso_or_sys_path) / "sys" / "fst.bin";
-        if (!fs::exists(boot_p) || !fs::exists(fst_p)) {
+        std::ifstream bf(boot_p, std::ios::binary);
+        std::ifstream ff(fst_p, std::ios::binary | std::ios::ate);
+        if (!bf || !ff) {
             err_msg = "Directory does not contain sys/boot.bin and sys/fst.bin: " + iso_or_sys_path;
             return false;
         }
-        std::ifstream bf(boot_p, std::ios::binary);
-        std::vector<uint8_t> boot_bytes((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
-        std::ifstream ff(fst_p, std::ios::binary);
-        std::vector<uint8_t> fst_bytes((std::istreambuf_iterator<char>(ff)), std::istreambuf_iterator<char>());
+        const auto fst_sz = ff.tellg();
+        if (fst_sz < 12 || fst_sz > 0x1000000) {
+            err_msg = "Invalid extracted FST size.";
+            return false;
+        }
+        std::vector<uint8_t> boot_bytes(0x440);
+        std::vector<uint8_t> fst_bytes(static_cast<size_t>(fst_sz));
+        if (!read_at(bf, 0, boot_bytes.data(), boot_bytes.size()) ||
+            !read_at(ff, 0, fst_bytes.data(), fst_bytes.size())) {
+            err_msg = "Truncated extracted disc headers.";
+            return false;
+        }
         is_extracted_dir_ = true;
         base_path_ = iso_or_sys_path;
         ok = parse_headers(boot_bytes, fst_bytes, err_msg);
@@ -84,14 +120,19 @@ bool IsoStreamReader::open(const std::string& iso_or_sys_path, std::string& err_
             return false;
         }
         std::vector<uint8_t> fst_bytes(fst_sz, 0);
-        iso.seekg(fst_off, std::ios::beg);
-        iso.read(reinterpret_cast<char*>(fst_bytes.data()), static_cast<std::streamsize>(fst_sz));
+        if (!read_at(iso, fst_off, fst_bytes.data(), fst_bytes.size())) {
+            err_msg = "Truncated FST in ISO.";
+            return false;
+        }
         is_extracted_dir_ = false;
         base_path_ = iso_or_sys_path;
         ok = parse_headers(boot_bytes, fst_bytes, err_msg);
     }
     if (ok) {
         set_active_instance(this);
+    } else {
+        files_.clear();
+        path_index_.clear();
     }
     return ok;
 }
@@ -107,7 +148,8 @@ bool IsoStreamReader::parse_headers(const std::vector<uint8_t>& boot_bin, const 
         return false;
     }
     game_id_ = std::string(reinterpret_cast<const char*>(&boot_bin[0]), 6);
-    game_title_ = reinterpret_cast<const char*>(&boot_bin[0x20]);
+    const char* title = reinterpret_cast<const char*>(&boot_bin[0x20]);
+    game_title_.assign(title, std::find(title, title + 0x3E0, '\0'));
     dol_offset_ = read_be32(&boot_bin[0x420]);
     fst_offset_ = read_be32(&boot_bin[0x424]);
     fst_size_   = read_be32(&boot_bin[0x428]);
@@ -117,11 +159,11 @@ bool IsoStreamReader::parse_headers(const std::vector<uint8_t>& boot_bin, const 
         return false;
     }
     uint32_t num_entries = read_be32(&fst_bin[8]);
-    uint32_t str_table_off = num_entries * 12;
-    if (str_table_off > fst_bin.size()) {
+    if (fst_bin[0] != 1 || num_entries == 0 || num_entries > fst_bin.size() / 12) {
         err_msg = "Corrupted FST string table offset.";
         return false;
     }
+    const size_t str_table_off = static_cast<size_t>(num_entries) * 12;
 
     std::vector<std::pair<uint32_t, std::string>> dir_stack;
     dir_stack.emplace_back(num_entries, "");
@@ -138,16 +180,34 @@ bool IsoStreamReader::parse_headers(const std::vector<uint8_t>& boot_bin, const 
         uint32_t offset_or_parent = read_be32(&ent[4]);
         uint32_t size_or_next     = read_be32(&ent[8]);
 
-        std::string name;
-        for (size_t k = str_table_off + name_off; k < fst_bin.size(); ++k) {
-            char c = static_cast<char>(fst_bin[k]);
-            if (c == '\0') break;
-            name.push_back(c);
+        if (ent[0] > 1 || name_off >= fst_bin.size() - str_table_off) {
+            err_msg = "Invalid FST entry.";
+            return false;
+        }
+        const auto* begin = reinterpret_cast<const char*>(fst_bin.data() + str_table_off + name_off);
+        const auto* end = reinterpret_cast<const char*>(fst_bin.data() + fst_bin.size());
+        const auto* nul = std::find(begin, end, '\0');
+        if (nul == begin || nul == end) {
+            err_msg = "Invalid FST name.";
+            return false;
+        }
+        const std::string name(begin, nul);
+        if (name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos) {
+            err_msg = "Invalid FST path component.";
+            return false;
         }
         std::string full_path = dir_stack.back().second + "/" + name;
         if (is_dir) {
+            if (size_or_next <= idx || size_or_next > dir_stack.back().first) {
+                err_msg = "Invalid FST directory extent.";
+                return false;
+            }
             dir_stack.emplace_back(size_or_next, full_path);
         } else {
+            if (!is_extracted_dir_ && size_or_next > UINT32_MAX - offset_or_parent) {
+                err_msg = "Invalid FST file extent.";
+                return false;
+            }
             IsoFileEntry fe;
             fe.path        = full_path;
             fe.disc_offset = offset_or_parent;
@@ -181,27 +241,22 @@ const IsoFileEntry* IsoStreamReader::get_file_by_entrynum(int32_t entrynum) cons
 
 std::vector<uint8_t> IsoStreamReader::read_slice(uint32_t disc_offset, uint32_t length) const {
     if (!is_open_ || is_extracted_dir_) return {};
-    std::ifstream iso(base_path_, std::ios::binary);
-    if (!iso.is_open()) return {};
-    std::vector<uint8_t> buf(length, 0);
-    iso.seekg(disc_offset, std::ios::beg);
-    iso.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(length));
+    std::ifstream iso(base_path_, std::ios::binary | std::ios::ate);
+    if (!iso || static_cast<uint64_t>(disc_offset) + length > static_cast<uint64_t>(iso.tellg())) return {};
+    std::vector<uint8_t> buf(length);
+    if (!read_at(iso, disc_offset, buf.data(), buf.size())) return {};
     return buf;
 }
 
 std::vector<uint8_t> IsoStreamReader::read_file(const std::string& virtual_path) const {
+    if (!is_open_) return {};
     const IsoFileEntry* fe = find_file(virtual_path);
     if (fe && !is_extracted_dir_) {
         return read_slice(fe->disc_offset, fe->size_bytes);
     }
     if (is_extracted_dir_) {
-        std::string rel = fe ? fe->path : virtual_path;
-        if (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
-        fs::path local_p = fs::path(base_path_) / rel;
-        if (!fs::exists(local_p)) {
-            local_p = fs::path(base_path_) / "files" / rel;
-        }
-        if (fs::exists(local_p)) {
+        const auto local_p = extracted_file_path(base_path_, fe ? fe->path : virtual_path);
+        if (!local_p.empty()) {
             std::ifstream in(local_p, std::ios::binary);
             return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         }
@@ -215,61 +270,55 @@ std::vector<uint8_t> IsoStreamReader::read_file_slice(int32_t entrynum, uint32_t
     if (!is_extracted_dir_) {
         uint32_t avail = (offset < fe->size_bytes) ? (fe->size_bytes - offset) : 0u;
         uint32_t to_read = (std::min)(length, avail);
-        std::vector<uint8_t> out(length, 0);
-        if (to_read > 0) {
-            auto part = read_slice(fe->disc_offset + offset, to_read);
-            std::memcpy(out.data(), part.data(), part.size());
-        }
+        if (to_read == 0) return std::vector<uint8_t>(length, 0);
+        auto out = read_slice(fe->disc_offset + offset, to_read);
+        if (out.empty()) return {};
+        out.resize(length, 0);
         return out;
     } else {
-        auto full = read_file(fe->path);
+        const auto path = extracted_file_path(base_path_, fe->path);
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file) return {};
+        const auto size = file.tellg();
+        if (size < 0) return {};
         std::vector<uint8_t> out(length, 0);
-        if (offset < full.size()) {
-            size_t to_copy = (std::min)(static_cast<size_t>(length), full.size() - static_cast<size_t>(offset));
-            std::memcpy(out.data(), full.data() + offset, to_copy);
-        }
+        if (offset < static_cast<uint64_t>(size) &&
+            !read_at(file, offset, out.data(), (std::min<uint64_t>)(length, static_cast<uint64_t>(size) - offset))) return {};
         return out;
     }
 }
 
 bool IsoStreamReader::load_main_dol_into_memory(Memory& mem, uint32_t& out_entry_point) const {
-    std::vector<uint8_t> dol_bytes;
-    if (is_extracted_dir_) {
-        fs::path dp = fs::path(base_path_) / "sys" / "main.dol";
-        if (!fs::exists(dp)) return false;
-        std::ifstream in(dp, std::ios::binary);
-        dol_bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    } else {
-        auto hdr = read_slice(dol_offset_, 0x100);
-        if (hdr.size() < 0x100) return false;
-        uint32_t max_end = 0x100;
-        for (int i = 0; i < 18; ++i) {
-            uint32_t off = read_be32(&hdr[i * 4]);
-            uint32_t sz  = read_be32(&hdr[0x90 + i * 4]);
-            if (sz > 0 && off + sz > max_end) max_end = off + sz;
-        }
-        dol_bytes = read_slice(dol_offset_, max_end);
-    }
+    if (!is_open_) return false;
+    const fs::path path = is_extracted_dir_ ? fs::path(base_path_) / "sys" / "main.dol" : fs::path(base_path_);
+    const uint64_t base = is_extracted_dir_ ? 0u : dol_offset_;
+    std::ifstream file(path, std::ios::binary);
+    std::array<uint8_t, 0x100> header{};
+    if (!read_at(file, base, header.data(), header.size())) return false;
 
-    if (dol_bytes.size() < 0x100) return false;
-    out_entry_point = read_be32(&dol_bytes[0xE0]);
-
-    for (int i = 0; i < 7; ++i) {
-        uint32_t off   = read_be32(&dol_bytes[0x00 + i * 4]);
-        uint32_t vaddr = read_be32(&dol_bytes[0x48 + i * 4]);
-        uint32_t sz    = read_be32(&dol_bytes[0x90 + i * 4]);
-        if (sz > 0 && off + sz <= dol_bytes.size()) {
-            mem.write_bytes(vaddr, &dol_bytes[off], sz);
+    struct Section {
+        uint32_t vaddr = 0;
+        std::vector<uint8_t> data;
+    };
+    std::array<Section, 18> sections;
+    size_t total_size = 0;
+    for (size_t i = 0; i < sections.size(); ++i) {
+        const uint32_t off = read_be32(&header[i * 4]);
+        const uint32_t vaddr = read_be32(&header[0x48 + i * 4]);
+        const uint32_t size = read_be32(&header[0x90 + i * 4]);
+        if (size == 0) continue;
+        total_size += size;
+        if (off < header.size() || size > Memory::ram_bytes_remaining(vaddr) || total_size > kGcRamSize) {
+            return false;
         }
+        sections[i].vaddr = vaddr;
+        sections[i].data.resize(size);
+        if (!read_at(file, base + off, sections[i].data.data(), size)) return false;
     }
-    for (int i = 0; i < 11; ++i) {
-        uint32_t off   = read_be32(&dol_bytes[0x1C + i * 4]);
-        uint32_t vaddr = read_be32(&dol_bytes[0x64 + i * 4]);
-        uint32_t sz    = read_be32(&dol_bytes[0xAC + i * 4]);
-        if (sz > 0 && off + sz <= dol_bytes.size()) {
-            mem.write_bytes(vaddr, &dol_bytes[off], sz);
-        }
+    for (const auto& section : sections) {
+        mem.write_bytes(section.vaddr, section.data.data(), section.data.size());
     }
+    out_entry_point = read_be32(&header[0xE0]);
 
     // Populate FileTbl entrynums (0x80173284, 34 entries of { const char* path, int32_t entrynum })
     for (uint32_t i = 0; i < 34u; ++i) {
@@ -290,37 +339,34 @@ std::vector<uint8_t> IsoStreamReader::lzs_decode(const uint8_t* src, size_t src_
     if (!src || src_len < 13) return {};
     uint32_t decomp_size    = read_be32(&src[0]);
     uint32_t bitstream_size = read_be32(&src[4]);
-    if (12u + bitstream_size > src_len || decomp_size > 0x02000000u) return {};
+    if (bitstream_size == 0 || bitstream_size > src_len - 12u || decomp_size > 0x02000000u) return {};
 
     std::vector<uint8_t> out;
     out.reserve(decomp_size);
 
-    size_t bit_ptr  = 12;
-    size_t data_ptr = 12 + bitstream_size;
-    uint8_t cur_bits = src[bit_ptr];
+    const size_t bits_end = 12u + static_cast<size_t>(bitstream_size);
+    size_t bit_ptr = 12u;
+    size_t data_ptr = bits_end;
     int bit_idx = 7;
 
     auto get_bit = [&]() -> int {
-        int b = 0;
-        if (bit_idx == 0) {
-            b = cur_bits & 1;
-            bit_idx = 7;
-            bit_ptr++;
-            cur_bits = (bit_ptr < src_len) ? src[bit_ptr] : 0;
-        } else {
-            b = (cur_bits >> bit_idx) & 1;
-            bit_idx--;
-        }
+        if (bit_ptr == bits_end) return -1;
+        const int b = (src[bit_ptr] >> bit_idx) & 1;
+        if (bit_idx-- == 0) { bit_idx = 7; ++bit_ptr; }
         return b;
     };
 
     while (out.size() < decomp_size && data_ptr < src_len) {
-        if (get_bit() == 1) {
+        const int literal = get_bit();
+        if (literal < 0) break;
+        if (literal == 1) {
             out.push_back(src[data_ptr++]);
         } else {
             int32_t neg_offset = 0;
             uint32_t match_len = 0;
-            if (get_bit() == 1) {
+            const int long_match = get_bit();
+            if (long_match < 0) break;
+            if (long_match == 1) {
                 if (data_ptr + 1 >= src_len) break;
                 uint8_t b0 = src[data_ptr];
                 uint8_t b1 = src[data_ptr + 1];
@@ -344,7 +390,7 @@ std::vector<uint8_t> IsoStreamReader::lzs_decode(const uint8_t* src, size_t src_
             } else {
                 int bit_c = get_bit();
                 int bit_d = get_bit();
-                if (data_ptr >= src_len) break;
+                if (bit_c < 0 || bit_d < 0 || data_ptr >= src_len) break;
                 uint8_t off8 = src[data_ptr++];
                 neg_offset = static_cast<int32_t>(static_cast<uint32_t>(off8) | 0xFFFFFF00u);
                 match_len = static_cast<uint32_t>((bit_c << 1) | bit_d) + 2u;

@@ -43,9 +43,9 @@ public:
 
     void set_mirror_stderr(bool enable);
     bool should_log(LogLevel lvl) const {
+        const int min_level = min_level_.load(std::memory_order_acquire);
         return initialized_.load(std::memory_order_acquire) &&
-               static_cast<int>(lvl) >= min_level_.load(std::memory_order_acquire) &&
-               min_level_.load(std::memory_order_acquire) < static_cast<int>(LogLevel::Off);
+               static_cast<int>(lvl) >= min_level && lvl < LogLevel::Off;
     }
 
     void set_current_frame(uint32_t frame) { current_frame_.store(frame, std::memory_order_relaxed); }

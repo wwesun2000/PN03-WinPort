@@ -17,6 +17,8 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <wrl/client.h>
+#include <wrl/client.h>
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -194,6 +196,9 @@ const char* Win32D3D11Host::fxaa_post_hlsl_source() {
 
 Win32D3D11Host::~Win32D3D11Host() {
 #ifdef _WIN32
+    if (swap_chain_ && cfg_.window_mode == WindowMode::ExclusiveFullscreen) {
+        static_cast<IDXGISwapChain*>(swap_chain_)->SetFullscreenState(FALSE, nullptr);
+    }
     for (auto& kv : tex_srv_cache_) {
         if (kv.second) static_cast<ID3D11ShaderResourceView*>(kv.second)->Release();
     }
@@ -207,6 +212,7 @@ Win32D3D11Host::~Win32D3D11Host() {
     if (dss_depth_none_)       static_cast<ID3D11DepthStencilState*>(dss_depth_none_)->Release();
     if (dss_depth_ro_)         static_cast<ID3D11DepthStencilState*>(dss_depth_ro_)->Release();
     if (dss_depth_rw_)         static_cast<ID3D11DepthStencilState*>(dss_depth_rw_)->Release();
+    if (blend_additive_one_)   static_cast<ID3D11BlendState*>(blend_additive_one_)->Release();
     if (blend_additive_)       static_cast<ID3D11BlendState*>(blend_additive_)->Release();
     if (blend_alpha_)          static_cast<ID3D11BlendState*>(blend_alpha_)->Release();
     if (blend_opaque_)         static_cast<ID3D11BlendState*>(blend_opaque_)->Release();
@@ -240,6 +246,7 @@ Win32D3D11Host::~Win32D3D11Host() {
     if (swap_chain_)           static_cast<IDXGISwapChain*>(swap_chain_)->Release();
     if (d3d_context_)       static_cast<ID3D11DeviceContext*>(d3d_context_)->Release();
     if (d3d_device_)        static_cast<ID3D11Device*>(d3d_device_)->Release();
+    if (hwnd_ && IsWindow(static_cast<HWND>(hwnd_))) DestroyWindow(static_cast<HWND>(hwnd_));
 #endif
 }
 
@@ -259,6 +266,10 @@ static LRESULT CALLBACK PN03D3D11WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (host) host->mark_close_requested();
             DestroyWindow(hwnd);
             return 0;
+        case WM_NCDESTROY:
+            if (host) host->mark_window_destroyed();
+            release_pn03_window_icon(hwnd);
+            break;
         case WM_DESTROY:
             if (host) host->mark_close_requested();
             return 0;
@@ -290,7 +301,7 @@ void Win32D3D11Host::enable_process_dpi_awareness() {
 void Win32D3D11Host::handle_window_resize(uint32_t width, uint32_t height) {
 #ifdef _WIN32
     if (!swap_chain_ || !d3d_device_ || !d3d_context_ || width == 0u || height == 0u) return;
-    if (width == swapchain_width_ && height == swapchain_height_) return;
+    if (swapchain_rtv_ && width == swapchain_width_ && height == swapchain_height_) return;
     auto* dev = static_cast<ID3D11Device*>(d3d_device_);
     auto* ctx = static_cast<ID3D11DeviceContext*>(d3d_context_);
     auto* sc  = static_cast<IDXGISwapChain*>(swap_chain_);
@@ -301,19 +312,19 @@ void Win32D3D11Host::handle_window_resize(uint32_t width, uint32_t height) {
         static_cast<ID3D11RenderTargetView*>(swapchain_rtv_)->Release();
         swapchain_rtv_ = nullptr;
     }
-    if (SUCCEEDED(sc->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) {
-        ID3D11Texture2D* back_buf = nullptr;
-        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buf))) && back_buf) {
-            ID3D11RenderTargetView* rtv = nullptr;
-            if (SUCCEEDED(dev->CreateRenderTargetView(back_buf, nullptr, &rtv)) && rtv) {
-                swapchain_rtv_ = rtv;
-            }
-            D3D11_TEXTURE2D_DESC bd{};
-            back_buf->GetDesc(&bd);
-            swapchain_width_  = bd.Width;
-            swapchain_height_ = bd.Height;
-            back_buf->Release();
-        }
+    const HRESULT resized = sc->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(resized)) {
+        PN03_LOGF(LogLevel::Warn, "D3D11", "ResizeBuffers failed (0x%08lX)", static_cast<unsigned long>(resized));
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> back_buf;
+    if (SUCCEEDED(sc->GetBuffer(0, IID_PPV_ARGS(back_buf.GetAddressOf())))) {
+        ID3D11RenderTargetView* rtv = nullptr;
+        dev->CreateRenderTargetView(back_buf.Get(), nullptr, &rtv);
+        swapchain_rtv_ = rtv;
+        D3D11_TEXTURE2D_DESC bd{};
+        back_buf->GetDesc(&bd);
+        swapchain_width_  = bd.Width;
+        swapchain_height_ = bd.Height;
     }
 #else
     (void)width;
@@ -384,6 +395,10 @@ bool Win32D3D11Host::create_render_window_and_d3d11(std::string& err_msg, bool h
         back_buf->Release();
         swapchain_rtv_ = rtv;
     }
+    if (!swapchain_rtv_) {
+        err_msg = "Failed to create the D3D11 backbuffer view.";
+        return false;
+    }
 
     if (!create_offscreen_efb_and_fxaa(err_msg)) {
         return false;
@@ -440,8 +455,9 @@ bool Win32D3D11Host::create_render_window_and_d3d11(std::string& err_msg, bool h
 
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth      = static_cast<UINT>((sizeof(GXSceneConstantsCPU) + 15u) & ~15u);
-    cbd.Usage          = D3D11_USAGE_DEFAULT;
+    cbd.Usage          = D3D11_USAGE_DYNAMIC;
     cbd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     ID3D11Buffer* cb = nullptr;
     dev->CreateBuffer(&cbd, nullptr, &cb);
     scene_cb_ = cb;
@@ -515,6 +531,12 @@ bool Win32D3D11Host::create_render_window_and_d3d11(std::string& err_msg, bool h
     dev->CreateBlendState(&bd, &bs_add);
     blend_additive_ = bs_add;
 
+    bd.RenderTarget[0].SrcBlend              = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlend             = D3D11_BLEND_ONE;
+    ID3D11BlendState* bs_add_one = nullptr;
+    dev->CreateBlendState(&bd, &bs_add_one);
+    blend_additive_one_ = bs_add_one;
+
     // Create Depth-Stencil States (RW, RO, Disabled for 2D UI)
     D3D11_DEPTH_STENCIL_DESC dssd{};
     dssd.DepthEnable    = TRUE;
@@ -563,6 +585,14 @@ bool Win32D3D11Host::create_render_window_and_d3d11(std::string& err_msg, bool h
     dev->CreateRasterizerState(&rsd, &rs);
     rs_fullscreen_ = rs;
 #endif
+    if (!vs_ || !ps_ || !input_layout_ || !dynamic_vb_ || !dynamic_ib_ || !scene_cb_ ||
+        !default_white_srv_ || !fxaa_vs_ || !fxaa_ps_ || !blit_ps_ || !fxaa_cb_ ||
+        !blend_opaque_ || !blend_alpha_ || !blend_additive_ || !blend_additive_one_ ||
+        !rs_cull_none_ || !rs_cull_front_ || !rs_cull_back_ || !rs_fullscreen_ ||
+        !dss_depth_none_ || !dss_depth_ro_ || !dss_depth_rw_ || !sampler_linear_clamp_) {
+        err_msg = "Failed to create required D3D11 pipeline resources.";
+        return false;
+    }
     initialized_ = true;
     return true;
 }
@@ -780,14 +810,29 @@ void* Win32D3D11Host::get_or_create_texture_srv(
     if (!d3d_device_ || tex.width == 0 || tex.height == 0 || tex.data_vaddr < kGcRamBase) {
         return default_white_srv_;
     }
-    uint64_t key = (static_cast<uint64_t>(tex.data_vaddr) << 32) ^
-                   (static_cast<uint64_t>(tlut.data_vaddr & 0xFFFFFu) << 12) ^
-                   (static_cast<uint64_t>(tex.width) << 16) ^
-                   static_cast<uint64_t>(tex.height) ^
-                   (static_cast<uint64_t>(tex.format & 0xFu) << 28);
+    const uint64_t tlut_key = tlut.has_snapshot
+        ? tlut.snapshot_hash
+        : ((static_cast<uint64_t>(tlut.data_vaddr) << 16) ^ (static_cast<uint64_t>(tlut.format) << 8) ^ tlut.num_entries);
+    const uint64_t addr_key = (static_cast<uint64_t>(tex.data_vaddr) << 32) ^
+                              (tlut_key * 1099511628211ULL) ^
+                              (static_cast<uint64_t>(tex.width) << 16) ^
+                              static_cast<uint64_t>(tex.height) ^
+                              (static_cast<uint64_t>(tex.format & 0xFu) << 28);
+    const uint64_t cur_gen = gx.texture_invalidation_generation();
+    if (cur_gen == last_tex_invalidation_gen_) {
+        auto fit = frame_tex_srv_dedup_.find(addr_key);
+        if (fit != frame_tex_srv_dedup_.end()) {
+            return fit->second;
+        }
+    } else {
+        frame_tex_srv_dedup_.clear();
+        last_tex_invalidation_gen_ = cur_gen;
+    }
+    const uint64_t key = gx.compute_gc_texture_content_hash(mem, tex, &tlut);
     auto it = tex_srv_cache_.find(key);
     if (it != tex_srv_cache_.end()) {
         tex_srv_lru_[key] = ++cache_lru_tick_;
+        frame_tex_srv_dedup_[addr_key] = it->second;
         return it->second;
     }
 
@@ -808,6 +853,9 @@ void* Win32D3D11Host::get_or_create_texture_srv(
             }
         }
         if (oldest_it != tex_srv_cache_.end()) {
+            std::erase_if(frame_tex_srv_dedup_, [srv = oldest_it->second](const auto& entry) {
+                return entry.second == srv;
+            });
             if (oldest_it->second) {
                 static_cast<ID3D11ShaderResourceView*>(oldest_it->second)->Release();
             }
@@ -842,6 +890,7 @@ void* Win32D3D11Host::get_or_create_texture_srv(
 
     tex_srv_cache_[key] = srv;
     tex_srv_lru_[key]   = ++cache_lru_tick_;
+    frame_tex_srv_dedup_[addr_key] = srv;
     return srv;
 }
 
@@ -980,7 +1029,7 @@ void Win32D3D11Host::render_overlay_texts_to_swapchain(const GX3DInterface& gx) 
 
     std::vector<GXVertex> ov_verts;
     std::vector<uint32_t> ov_indices;
-    struct OvDrawItem { void* srv; uint32_t idx_off; };
+    struct OvDrawItem { Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv; uint32_t idx_off; };
     std::vector<OvDrawItem> ov_items;
     ov_verts.reserve(overlays.size() * 8u);
     ov_indices.reserve(overlays.size() * 12u);
@@ -996,7 +1045,8 @@ void Win32D3D11Host::render_overlay_texts_to_swapchain(const GX3DInterface& gx) 
         ov_verts.push_back({{x,     y + h, 0.1f}, {0, 0, 1}, {r, g, b, a}, {0.0f, 1.0f}});
         ov_indices.push_back(vbase + 0u); ov_indices.push_back(vbase + 1u); ov_indices.push_back(vbase + 2u);
         ov_indices.push_back(vbase + 0u); ov_indices.push_back(vbase + 2u); ov_indices.push_back(vbase + 3u);
-        ov_items.push_back({tsrv, ibase});
+        ov_items.push_back({Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>(
+            static_cast<ID3D11ShaderResourceView*>(tsrv)), ibase});
     };
 
     const uint16_t* dsrc = gx.disp_copy_src();
@@ -1006,13 +1056,13 @@ void Win32D3D11Host::render_overlay_texts_to_swapchain(const GX3DInterface& gx) 
     const float src_h = static_cast<float>((std::max)(16u, static_cast<uint32_t>(dsrc[3])));
 
     for (const auto& item : overlays) {
+        if (!std::isfinite(item.scale) || item.scale <= 0.0f ||
+            !std::isfinite(item.x) || !std::isfinite(item.y)) continue;
         int tw = 0, th = 0;
         void* tsrv = get_or_create_text_srv(item.text, tw, th);
         if (!tsrv || tw <= 0 || th <= 0) continue;
-        const float w = static_cast<float>(tw) * item.scale;
-        const float h = static_cast<float>(th) * item.scale;
-        const float ix = (std::min)(item.x, src_x + (std::max)(4.0f, src_w - w - 28.0f));
-        const float iy = (std::min)(item.y, src_y + (std::max)(4.0f, src_h - h - 4.0f));
+        const auto [ix, iy, w, h] = fit_overlay_text_rect(
+            item.x, item.y, item.scale, tw, th, src_x, src_y, src_w, src_h);
         const float r = ((item.rgba >> 24) & 0xFFu) / 255.0f;
         const float g = ((item.rgba >> 16) & 0xFFu) / 255.0f;
         const float b = ((item.rgba >> 8) & 0xFFu) / 255.0f;
@@ -1024,14 +1074,12 @@ void Win32D3D11Host::render_overlay_texts_to_swapchain(const GX3DInterface& gx) 
 
     auto* ctx = static_cast<ID3D11DeviceContext*>(d3d_context_);
     D3D11_MAPPED_SUBRESOURCE ov_map{};
-    if (SUCCEEDED(ctx->Map(static_cast<ID3D11Buffer*>(dynamic_vb_), 0, D3D11_MAP_WRITE_DISCARD, 0, &ov_map))) {
-        std::memcpy(ov_map.pData, ov_verts.data(), ov_verts.size() * sizeof(GXVertex));
-        ctx->Unmap(static_cast<ID3D11Buffer*>(dynamic_vb_), 0);
-    }
-    if (SUCCEEDED(ctx->Map(static_cast<ID3D11Buffer*>(dynamic_ib_), 0, D3D11_MAP_WRITE_DISCARD, 0, &ov_map))) {
-        std::memcpy(ov_map.pData, ov_indices.data(), ov_indices.size() * sizeof(uint32_t));
-        ctx->Unmap(static_cast<ID3D11Buffer*>(dynamic_ib_), 0);
-    }
+    if (FAILED(ctx->Map(static_cast<ID3D11Buffer*>(dynamic_vb_), 0, D3D11_MAP_WRITE_DISCARD, 0, &ov_map))) return;
+    std::memcpy(ov_map.pData, ov_verts.data(), ov_verts.size() * sizeof(GXVertex));
+    ctx->Unmap(static_cast<ID3D11Buffer*>(dynamic_vb_), 0);
+    if (FAILED(ctx->Map(static_cast<ID3D11Buffer*>(dynamic_ib_), 0, D3D11_MAP_WRITE_DISCARD, 0, &ov_map))) return;
+    std::memcpy(ov_map.pData, ov_indices.data(), ov_indices.size() * sizeof(uint32_t));
+    ctx->Unmap(static_cast<ID3D11Buffer*>(dynamic_ib_), 0);
 
     auto* out_rtv = static_cast<ID3D11RenderTargetView*>(swapchain_rtv_);
     ctx->OMSetRenderTargets(1, &out_rtv, nullptr);
@@ -1065,7 +1113,12 @@ void Win32D3D11Host::render_overlay_texts_to_swapchain(const GX3DInterface& gx) 
     cdata.uViewportSize[1] = out_vp.Height;
     cdata.uTevMode         = 0u;
     cdata.uTevScale        = 1.0f;
-    ctx->UpdateSubresource(cb, 0, nullptr, &cdata, 0, 0);
+    {
+        D3D11_MAPPED_SUBRESOURCE cb_map{};
+        if (FAILED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &cb_map))) return;
+        std::memcpy(cb_map.pData, &cdata, sizeof(cdata));
+        ctx->Unmap(cb, 0);
+    }
 
     if (auto* ss = static_cast<ID3D11SamplerState*>(sampler_linear_clamp_ ? sampler_linear_clamp_ : samplers_[0])) {
         ctx->PSSetSamplers(0, 1, &ss);
@@ -1074,7 +1127,7 @@ void Win32D3D11Host::render_overlay_texts_to_swapchain(const GX3DInterface& gx) 
     ctx->OMSetBlendState(static_cast<ID3D11BlendState*>(blend_alpha_), blend_factor, 0xFFFFFFFFu);
     ctx->OMSetDepthStencilState(static_cast<ID3D11DepthStencilState*>(dss_depth_none_), 0);
     for (const auto& oi : ov_items) {
-        auto* srv = static_cast<ID3D11ShaderResourceView*>(oi.srv);
+        auto* srv = oi.srv.Get();
         ctx->PSSetShaderResources(0, 1, &srv);
         ctx->DrawIndexed(6u, oi.idx_off, 0);
     }
@@ -1094,6 +1147,8 @@ void Win32D3D11Host::render_gx_draw_batches(const Memory& mem, GX3DInterface& gx
     if (!d3d_context_ || !vs_ || !ps_ || !input_layout_ || !dynamic_vb_ || !dynamic_ib_ || !scene_cb_) {
         return;
     }
+    frame_tex_srv_dedup_.clear();
+    last_tex_invalidation_gen_ = gx.texture_invalidation_generation();
     const bool has_batches = !verts.empty() && !indices.empty() && !batches.empty();
     auto* ctx = static_cast<ID3D11DeviceContext*>(d3d_context_);
     last_disp_gamma_ = gx.disp_copy_gamma();
@@ -1113,15 +1168,13 @@ void Win32D3D11Host::render_gx_draw_batches(const Memory& mem, GX3DInterface& gx
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
         const size_t v_count = (std::min)(verts.size(), kHostMaxDynamicVertices);
-        if (SUCCEEDED(ctx->Map(static_cast<ID3D11Buffer*>(dynamic_vb_), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            std::memcpy(mapped.pData, verts.data(), v_count * sizeof(GXVertex));
-            ctx->Unmap(static_cast<ID3D11Buffer*>(dynamic_vb_), 0);
-        }
+        if (FAILED(ctx->Map(static_cast<ID3D11Buffer*>(dynamic_vb_), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        std::memcpy(mapped.pData, verts.data(), v_count * sizeof(GXVertex));
+        ctx->Unmap(static_cast<ID3D11Buffer*>(dynamic_vb_), 0);
         const size_t i_count = (std::min)(indices.size(), kHostMaxDynamicIndices);
-        if (SUCCEEDED(ctx->Map(static_cast<ID3D11Buffer*>(dynamic_ib_), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            std::memcpy(mapped.pData, indices.data(), i_count * sizeof(uint32_t));
-            ctx->Unmap(static_cast<ID3D11Buffer*>(dynamic_ib_), 0);
-        }
+        if (FAILED(ctx->Map(static_cast<ID3D11Buffer*>(dynamic_ib_), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        std::memcpy(mapped.pData, indices.data(), i_count * sizeof(uint32_t));
+        ctx->Unmap(static_cast<ID3D11Buffer*>(dynamic_ib_), 0);
 
         UINT stride = sizeof(GXVertex);
         UINT offset = 0;
@@ -1157,12 +1210,29 @@ void Win32D3D11Host::render_gx_draw_batches(const Memory& mem, GX3DInterface& gx
         GXSceneConstantsCPU prev_cdata{};
 
         for (const auto& batch : batches) {
-            if (batch.index_offset + batch.index_count > i_count) break;
+            if (!host_batch_indices_fit(batch, indices, i_count, v_count, verts.size()) ||
+                !host_viewport_is_finite(batch.viewport)) continue;
             if (batch.cull_mode == 3u) continue; // GX_CULL_ALL
 
-            const bool full_efb = should_ortho_batch_fill_efb(
+            bool full_efb = should_ortho_batch_fill_efb(
                 batch, verts.data(), v_count, indices.data(), i_count,
                 src_x, src_y, src_w, src_h);
+            bool widen_ortho_proj = false;
+            if (!full_efb && batch.proj_type == 1u && cfg_.aspect_ratio != AspectRatioMode::Original_4_3 &&
+                batch.index_count > 0u) {
+                const uint32_t check_n = (std::min)(batch.index_count, 64u);
+                for (uint32_t ii = 0u; ii < check_n; ++ii) {
+                    const uint32_t vi = indices[batch.index_offset + ii];
+                    if (vi < v_count) {
+                        const float vx = verts[vi].pos[0];
+                        if (vx < src_x - 2.0f || vx > src_x + src_w + 2.0f) {
+                            full_efb = true;
+                            widen_ortho_proj = true;
+                            break;
+                        }
+                    }
+                }
+            }
             const HostViewportRect eb = compute_2d_ortho_efb_bounds(efb_width_, efb_height_, full_efb);
             const float sx = eb.width  / src_w;
             const float sy = eb.height / src_h;
@@ -1178,8 +1248,8 @@ void Win32D3D11Host::render_gx_draw_batches(const Memory& mem, GX3DInterface& gx
             D3D11_VIEWPORT bvp{};
             bvp.TopLeftX = eb.x + (batch.viewport[0] - src_x) * sx;
             bvp.TopLeftY = eb.y + (batch.viewport[1] - src_y) * sy;
-            bvp.Width    = (batch.viewport[2] > 0.0f) ? (batch.viewport[2] * sx) : eb.width;
-            bvp.Height   = (batch.viewport[3] > 0.0f) ? (batch.viewport[3] * sy) : eb.height;
+            bvp.Width    = (std::max)(1.0f, (batch.viewport[2] > 0.0f) ? (batch.viewport[2] * sx) : eb.width);
+            bvp.Height   = (std::max)(1.0f, (batch.viewport[3] > 0.0f) ? (batch.viewport[3] * sy) : eb.height);
             bvp.MinDepth = std::clamp(batch.viewport[4], 0.0f, 1.0f);
             bvp.MaxDepth = std::clamp(batch.viewport[5], bvp.MinDepth, 1.0f);
             if (bvp.MaxDepth <= bvp.MinDepth) { bvp.MinDepth = 0.0f; bvp.MaxDepth = 1.0f; }
@@ -1189,15 +1259,11 @@ void Win32D3D11Host::render_gx_draw_batches(const Memory& mem, GX3DInterface& gx
                 ctx->RSSetViewports(1, &bvp);
             }
 
-            const int32_t sc_x = static_cast<int32_t>(batch.scissor[0]) - static_cast<int32_t>(dsrc[0]);
-            const int32_t sc_y = static_cast<int32_t>(batch.scissor[1]) - static_cast<int32_t>(dsrc[1]);
-            const uint32_t raw_sw = (batch.scissor[2] > 0u) ? batch.scissor[2] : static_cast<uint32_t>(src_w);
-            const uint32_t raw_sh = (batch.scissor[3] > 0u) ? batch.scissor[3] : static_cast<uint32_t>(src_h);
-            D3D11_RECT srect{};
-            srect.left   = static_cast<LONG>(std::clamp(eb.x + static_cast<float>(sc_x) * sx, 0.0f, static_cast<float>(efb_width_)));
-            srect.top    = static_cast<LONG>(std::clamp(eb.y + static_cast<float>(sc_y) * sy, 0.0f, static_cast<float>(efb_height_)));
-            srect.right  = static_cast<LONG>(std::clamp(eb.x + static_cast<float>(sc_x + static_cast<int32_t>(raw_sw)) * sx + 0.5f, static_cast<float>(srect.left), static_cast<float>(efb_width_)));
-            srect.bottom = static_cast<LONG>(std::clamp(eb.y + static_cast<float>(sc_y + static_cast<int32_t>(raw_sh)) * sy + 0.5f, static_cast<float>(srect.top), static_cast<float>(efb_height_)));
+            if (batch.scissor[2] == 0u || batch.scissor[3] == 0u) continue;
+            const auto scissor = compute_batch_scissor(
+                batch, dsrc, src_w, src_h, eb, efb_width_, efb_height_, cfg_.aspect_ratio);
+            if (scissor.right <= scissor.left || scissor.bottom <= scissor.top) continue;
+            const D3D11_RECT srect{scissor.left, scissor.top, scissor.right, scissor.bottom};
             if (!has_prev_sc || std::memcmp(&prev_sc, &srect, sizeof(srect)) != 0) {
                 prev_sc = srect;
                 has_prev_sc = true;
@@ -1220,6 +1286,12 @@ void Win32D3D11Host::render_gx_draw_batches(const Memory& mem, GX3DInterface& gx
             if (std::fabs(cdata.uProjection[0][0] - 1.0f) < 1e-4f && std::fabs(cdata.uProjection[1][1] - 1.0f) < 1e-4f) {
                 fill_ortho_rect(cdata.uProjection, src_x, src_y, src_w, src_h);
             }
+            if (widen_ortho_proj && efb_height_ > 0u) {
+                const float efb_aspect = static_cast<float>(efb_width_) / static_cast<float>(efb_height_);
+                const float x_scale = (4.0f / 3.0f) / (std::max)(1.0f, efb_aspect);
+                cdata.uProjection[0][0] *= x_scale;
+                cdata.uProjection[0][3] *= x_scale;
+            }
             std::memset(cdata.uModelView, 0, sizeof(cdata.uModelView));
             cdata.uModelView[0][0] = cdata.uModelView[1][1] = cdata.uModelView[2][2] = cdata.uModelView[3][3] = 1.0f;
             std::memcpy(cdata.uTevColor0, batch.tev_color, sizeof(cdata.uTevColor0));
@@ -1232,9 +1304,12 @@ void Win32D3D11Host::render_gx_draw_batches(const Memory& mem, GX3DInterface& gx
             cdata.uTevScale        = batch.tev_scale;
             cdata.uStage1Mode      = batch.has_stage1_tex ? batch.stage1_op : 0u;
             if (!has_prev_cb || std::memcmp(&prev_cdata, &cdata, sizeof(cdata)) != 0) {
+                D3D11_MAPPED_SUBRESOURCE cb_map{};
+                if (FAILED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &cb_map))) continue;
+                std::memcpy(cb_map.pData, &cdata, sizeof(cdata));
+                ctx->Unmap(cb, 0);
                 prev_cdata = cdata;
                 has_prev_cb = true;
-                ctx->UpdateSubresource(cb, 0, nullptr, &cdata, 0, 0);
             }
 
             void* srv_raw = default_white_srv_;
@@ -1268,7 +1343,7 @@ void Win32D3D11Host::render_gx_draw_batches(const Memory& mem, GX3DInterface& gx
             if (batch.blend_type == 0u) {
                 blend_ptr = blend_opaque_;
             } else if (batch.blend_type == 1u && batch.blend_dst == 1u) {
-                blend_ptr = blend_additive_;
+                blend_ptr = (batch.blend_src == 1u) ? blend_additive_one_ : blend_additive_;
             }
             if (blend_ptr != prev_blend) {
                 prev_blend = blend_ptr;
@@ -1327,7 +1402,11 @@ void Win32D3D11Host::end_d3d11_frame_and_present() {
         // When the 59.94Hz software pacer is active, it paces frame boundaries directly;
         // avoid SyncInterval=1 blocking on 60/144Hz VBlank to prevent beat-frequency hitches.
         const UINT sync_interval = (cfg_.vsync && !cfg_.limit_fps_60) ? 1u : 0u;
-        static_cast<IDXGISwapChain*>(swap_chain_)->Present(sync_interval, 0);
+        const HRESULT hr = static_cast<IDXGISwapChain*>(swap_chain_)->Present(sync_interval, 0);
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            PN03_LOGF(LogLevel::Error, "D3D11", "Present lost the device (0x%08lX)", static_cast<unsigned long>(hr));
+            close_requested_ = true;
+        }
     }
 #endif
 }

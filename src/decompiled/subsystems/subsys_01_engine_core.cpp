@@ -2,6 +2,7 @@
 // P.N.03 (GPNE08) Full-ISA Zero-Truncation Static Recompilation Unit: subsys_01_engine_core.cpp
 // Functions in this translation unit: 541
 // ============================================================================
+#include "pn03_audio_ax.hpp"
 #include "pn03_ppc_context.hpp"
 #include "pn03_symbols.hpp"
 #include "pn03_all_forwards.hpp"
@@ -11788,6 +11789,14 @@ loc_800CD08C:;
     /* 0x800CD0B8 */ return; // blr
 }
 
+static void wait_for_event_audio_retrace(PPCContext& ctx, Memory& mem) {
+    ctx.call_indirect(0x8010D0F8u, mem); // VIWaitForRetrace
+    // The event polls for stream readiness inside Scheduler. The launcher's audio
+    // loop cannot run until this call returns, so advance audio during the wait.
+    constexpr size_t samples_per_retrace = AudioAXInterface::kDefaultSampleRate * 1001u / 60000u;
+    global_audio_ax_interface().step_audio_frame(ctx, mem, samples_per_retrace);
+}
+
 // [0x800CD0BC] Snd_evt_str_start(long) (snd_meka.obj, 131 insns / 0x20C bytes)
 void Snd_evt_str_start_800CD0BC(PPCContext& ctx, Memory& mem) {
     (void)ctx; (void)mem;
@@ -11840,7 +11849,7 @@ loc_800CD15C:;
     /* 0x800CD164 */ ctx.r[30] = ctx.r[30] + (1); // addi r30, r30, 1
     /* 0x800CD168 */ if (ctx.eval_bc(12, 1)) goto loc_800CD2B4; // bc 12, 1, 0x800CD2B4
     /* 0x800CD16C */ SndWatcher_800CBFB8(ctx, mem); // bl 0x800CBFB8 <SndWatcher(void)>
-    /* 0x800CD170 */ ctx.call_indirect(0x8010D0F8u, mem); // bl 0x8010D0F8 <VIWaitForRetrace>
+    /* 0x800CD170 */ wait_for_event_audio_retrace(ctx, mem);
 loc_800CD174:;
     /* 0x800CD174 */ ctx.r[9] = 0x801C0000u; // lis r9, 0x801C
     /* 0x800CD178 */ ctx.r[3] = mem.read_u32(ctx.r[9] + (23516)); // lwz r3, 23516(r9) [0x801C5BDC]
@@ -11850,7 +11859,7 @@ loc_800CD174:;
     /* 0x800CD188 */ ctx.r[3] = 0x00000002u; // li r3, 2
     /* 0x800CD18C */ SndStmWkFree_800CBF78(ctx, mem); // bl 0x800CBF78 <SndStmWkFree(long)>
     /* 0x800CD190 */ SndWatcher_800CBFB8(ctx, mem); // bl 0x800CBFB8 <SndWatcher(void)>
-    /* 0x800CD194 */ ctx.call_indirect(0x8010D0F8u, mem); // bl 0x8010D0F8 <VIWaitForRetrace>
+    /* 0x800CD194 */ wait_for_event_audio_retrace(ctx, mem);
     /* 0x800CD198 */ ctx.r[4] = ctx.r[31]; // mr r4, r31
     /* 0x800CD19C */ ctx.r[5] = 0x00000001u; // li r5, 1
     /* 0x800CD1A0 */ ctx.r[6] = 0x00000000u; // li r6, 0
@@ -11863,7 +11872,7 @@ loc_800CD1B4:;
     /* 0x800CD1B8 */ ctx.cmp_s32(0, static_cast<int32_t>(ctx.r[0]), 60); // cmpwi cr0, r0, 60
     /* 0x800CD1BC */ ctx.r[30] = ctx.r[30] + (1); // addi r30, r30, 1
     /* 0x800CD1C0 */ if (ctx.eval_bc(12, 1)) goto loc_800CD2B4; // bc 12, 1, 0x800CD2B4
-    /* 0x800CD1C4 */ ctx.call_indirect(0x8010D0F8u, mem); // bl 0x8010D0F8 <VIWaitForRetrace>
+    /* 0x800CD1C4 */ wait_for_event_audio_retrace(ctx, mem);
 loc_800CD1C8:;
     /* 0x800CD1C8 */ ctx.r[3] = 0x00000002u; // li r3, 2
     /* 0x800CD1CC */ ctx.r[4] = ctx.r[31]; // mr r4, r31
@@ -11871,7 +11880,7 @@ loc_800CD1C8:;
     /* 0x800CD1D4 */ SndStmStatusCk_800CBEA8(ctx, mem); // bl 0x800CBEA8 <SndStmStatusCk(long, long, unsigned long)>
     /* 0x800CD1D8 */ ctx.cmp_s32(0, static_cast<int32_t>(ctx.r[3]), 0); // cmpwi cr0, r3, 0
     /* 0x800CD1DC */ if (ctx.eval_bc(12, 2)) goto loc_800CD1B4; // bc 12, 2, 0x800CD1B4
-    /* 0x800CD1E0 */ ctx.call_indirect(0x8010D0F8u, mem); // bl 0x8010D0F8 <VIWaitForRetrace>
+    /* 0x800CD1E0 */ wait_for_event_audio_retrace(ctx, mem);
 loc_800CD1E4:;
     /* 0x800CD1E4 */ ctx.r[9] = 0x80170000u; // lis r9, 0x8017
     /* 0x800CD1E8 */ ctx.r[28] = ctx.r[9] + (29640); // addi r28, r9, 29640 -> evt_bgm_tbl
@@ -11899,7 +11908,7 @@ loc_800CD224:;
     /* 0x800CD238 */ SndStmReq_800CBC70(ctx, mem); // bl 0x800CBC70 <SndStmReq(long, long, long, long, long)>
     /* 0x800CD23C */ goto loc_800CD2B4; // b 0x800CD2B4 <sub_800CD2B4>
 loc_800CD240:;
-    /* 0x800CD240 */ ctx.call_indirect(0x8010D0F8u, mem); // bl 0x8010D0F8 <VIWaitForRetrace>
+    /* 0x800CD240 */ wait_for_event_audio_retrace(ctx, mem);
 loc_800CD244:;
     /* 0x800CD244 */ ctx.r[3] = 0x00000002u; // li r3, 2
     /* 0x800CD248 */ ctx.r[4] = ctx.r[31]; // mr r4, r31

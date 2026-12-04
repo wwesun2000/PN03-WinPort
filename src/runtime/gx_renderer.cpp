@@ -94,6 +94,7 @@ bool ToolsRelLoader::link_rel_module(
     RelModuleHeader& out_hdr,
     uint32_t& out_prolog_vaddr
 ) {
+    out_prolog_vaddr = 0;
     if (rel_bytes.size() < 64) return false;
     out_hdr.id               = read_be32_rel(&rel_bytes[0x00]);
     out_hdr.num_sections     = read_be32_rel(&rel_bytes[0x0C]);
@@ -108,32 +109,46 @@ bool ToolsRelLoader::link_rel_module(
     out_hdr.prolog_offset    = read_be32_rel(&rel_bytes[0x34]);
     out_hdr.epilog_offset    = read_be32_rel(&rel_bytes[0x38]);
 
-    if (out_hdr.section_info_off + out_hdr.num_sections * 8 > rel_bytes.size()) {
+    if (out_hdr.section_info_off > rel_bytes.size() ||
+        out_hdr.num_sections > (rel_bytes.size() - out_hdr.section_info_off) / 8u ||
+        Memory::ram_bytes_remaining(base_load_vaddr) == 0u) {
         return false;
     }
 
-    std::vector<uint32_t> sec_vaddrs(out_hdr.num_sections, 0);
+    struct Section { uint32_t address = 0; uint32_t offset = 0; uint32_t size = 0; };
+    std::vector<Section> sections(out_hdr.num_sections);
     uint32_t cur_vaddr = base_load_vaddr;
 
     for (uint32_t i = 0; i < out_hdr.num_sections; ++i) {
-        const uint8_t* sinfo = &rel_bytes[out_hdr.section_info_off + i * 8];
+        const uint8_t* sinfo = &rel_bytes[out_hdr.section_info_off + static_cast<size_t>(i) * 8u];
         uint32_t off_raw = read_be32_rel(&sinfo[0]);
         uint32_t len     = read_be32_rel(&sinfo[4]);
         uint32_t sec_off = off_raw & ~3u;
         if (len == 0) continue;
 
         cur_vaddr = (cur_vaddr + 31u) & ~31u;
-        sec_vaddrs[i] = cur_vaddr;
-        if (sec_off > 0 && sec_off + len <= rel_bytes.size()) {
-            mem.write_bytes(cur_vaddr, &rel_bytes[sec_off], len);
+        if (len > Memory::ram_bytes_remaining(cur_vaddr) ||
+            (sec_off != 0u && (sec_off > rel_bytes.size() || len > rel_bytes.size() - sec_off))) {
+            return false;
         }
+        sections[i] = {cur_vaddr, sec_off, len};
         cur_vaddr += len;
     }
 
-    if (out_hdr.prolog_section < sec_vaddrs.size()) {
-        out_prolog_vaddr = sec_vaddrs[out_hdr.prolog_section] + out_hdr.prolog_offset;
-    } else {
-        out_prolog_vaddr = 0;
+    if (out_hdr.prolog_section < sections.size()) {
+        const auto& prolog = sections[out_hdr.prolog_section];
+        if (prolog.size != 0u) {
+            if (out_hdr.prolog_offset >= prolog.size) return false;
+            out_prolog_vaddr = prolog.address + out_hdr.prolog_offset;
+        }
+    }
+    for (const auto& section : sections) {
+        if (section.size == 0u) continue;
+        if (section.offset == 0u) {
+            std::memset(mem.raw_ptr(section.address), 0, section.size);
+        } else {
+            mem.write_bytes(section.address, &rel_bytes[section.offset], section.size);
+        }
     }
     return true;
 }

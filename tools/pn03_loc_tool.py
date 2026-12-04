@@ -118,11 +118,25 @@ def decode_moji_chunk(chunk_bytes: bytes) -> List[str]:
         vals = struct.unpack(f">{nwords}H", chunk_bytes[off : off + nwords * 2])
         has_term = False
         chars: List[str] = []
-        for v in vals:
+        idx = 0
+        while idx < len(vals):
+            v = vals[idx]
             if v == 0x0001:
                 has_term = True
                 break
+            if v in (0x0006, 0x000B, 0x000C, 0x000F):
+                if idx + 1 < len(vals):
+                    arg = vals[idx + 1]
+                    if v == 0x0006:
+                        chars.append(f"<col:{arg}>")
+                    elif v == 0x000B:
+                        chars.append(f"<0b:{arg:x}>")
+                    else:
+                        chars.append(f"<sub:{arg:04x}>")
+                idx += 2
+                continue
             if v in (0x0000, 0x0002):
+                idx += 1
                 continue
             if v == 0x0003:
                 chars.append("\n")
@@ -136,6 +150,7 @@ def decode_moji_chunk(chunk_bytes: bytes) -> List[str]:
                 chars.append(punct[v])
             else:
                 chars.append(f"<{v:02x}>")
+            idx += 1
         s = "".join(chars).strip()
         if s and has_term and any(ch.isalpha() for ch in s):
             messages.append(s)

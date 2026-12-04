@@ -127,6 +127,16 @@ struct XboxInputState {
     bool     btn_rs         = false; // Right Stick click
 };
 
+struct MouseInputState {
+    float delta_x = 0.0f;
+    float delta_y = 0.0f;
+    bool left_button = false;
+    bool right_button = false;
+    bool middle_button = false;
+    int wheel_delta = 0;
+    bool focused = true;
+};
+
 class PadXInputBridge {
 public:
     explicit PadXInputBridge(const RuntimeConfig& cfg) : cfg_(cfg) {}
@@ -136,6 +146,8 @@ public:
     static XboxInputState poll_any_controller(const RuntimeConfig& cfg, std::string* out_backend = nullptr);
     static void set_any_controller_rumble(const RuntimeConfig& cfg, float strength);
     GcPadStatus translate_to_gc_pad(const XboxInputState& xstate) const;
+    void apply_keyboard_and_mouse_to_gc_pad(GcPadStatus& pad, const MouseInputState* mouse_override = nullptr) const;
+    void reset_mouse_tracking() const;
 
     // Writes translated PADStatus[4] directly into GameCube RAM (0x801C4A68 Pad_data)
     void update_memory_pad_status(Memory& mem, const XboxInputState* override_state = nullptr);
@@ -156,6 +168,9 @@ private:
     RuntimeConfig cfg_;
     bool rumble_active_ = false;
     const XboxInputState* active_override_ = nullptr;
+    mutable bool mouse_anchor_valid_ = false;
+    mutable int last_mouse_x_ = 0;
+    mutable int last_mouse_y_ = 0;
 };
 
 // ============================================================================
@@ -312,6 +327,8 @@ void reset_hle_runtime_state(Memory& mem);
 void set_hle_call_trace(bool enabled);
 void enqueue_pending_hle_callback(uint32_t callback_vaddr, uint32_t arg0, uint32_t arg1 = 0u, uint32_t dvd_file_info = 0u);
 void flush_pending_hle_callbacks(PPCContext& ctx, Memory& mem);
+void step_ready_coop_threads(PPCContext& ctx, Memory& mem);
+void wait_for_thp_worker_queue(const Memory& mem, uint32_t queue);
 uint32_t execute_static_constructors(PPCContext& ctx, Memory& mem);
 
 // ============================================================================
@@ -324,6 +341,8 @@ public:
 
     explicit FramePacer(bool enabled = true, double target_hz = kNtscHz);
     ~FramePacer();
+    FramePacer(const FramePacer&) = delete;
+    FramePacer& operator=(const FramePacer&) = delete;
 
     void set_enabled(bool enabled);
     bool is_enabled() const { return enabled_; }
